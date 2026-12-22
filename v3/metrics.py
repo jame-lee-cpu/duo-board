@@ -1,0 +1,599 @@
+"""Project-scoped collaboration metrics derived read-only from SQLite and verified snapshots."""
+from contextlib import closing
+from html import escape
+import json
+from pathlib import Path
+import sqlite3
+from statistics import median
+from . import assets, tracking
+
+
+def _safe_delta(start, end, anomalies):
+    if not start or not end:
+        return None
+    d = end - start
+    if d < 0:
+        anomalies.append({'start': start, 'end': end, 'delta': round(d, 3)})
+        return None
+    return round(d, 3)
+
+
+def _summarize_durations(values):
+    clean = [v for v in values if v is not None]
+    if not clean:
+        return {'count': 0, 'median_s': None, 'total_s': None}
+    return {
+        'count': len(clean),
+        'median_s': round(median(clean), 2),
+        'total_s': round(sum(clean), 2),
+    }
+
+
+def _load_handoff_rows(board, bid=None):
+    route = board.home.parent.parent / 'handoff.sqlite'
+    if not route.is_file():
+        return None, False
+    rows = []
+    seen_ids = set()
+    try:
+        with closing(sqlite3.connect(route.as_uri() + '?mode=ro', uri=True, timeout=0.5)) as db:
+            db.row_factory = sqlite3.Row
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for tbl, is_prev in (('deliveries', False), ('previous_deliveries', True)):
+                if tbl not in tables:
+                    continue
+                if bid is None:
+                    q = f'SELECT id,board,task,recipient,state,created,changed FROM {tbl} WHERE project=?'
+                    params = (board.project,)
+                else:
+                    q = f'SELECT id,board,task,recipient,state,created,changed FROM {tbl} WHERE project=? AND board=?'
+                    params = (board.project, bid)
+                for r in db.execute(q, params):
+                    if r['id'] in seen_ids:
+                        continue
+                    seen_ids.add(r['id'])
+                    item = dict(r)
+                    item['recovered_prior'] = is_prev
+                    item['effective_state'] = tracking.transport(item) if not is_prev else item['state']
+                    rows.append(item)
+    except sqlite3.Error:
+        return None, True
+    return rows, False
+
+
+def _empty_role():
+    return {
+        'events_total': 0,
+        'events_by_kind': {},
+        'artifacts_frozen_versions': 0,
+        'artifacts_frozen_files': 0,
+        'artifacts_unverified_files': 0,
+        'tasks_assigned': 0,
+        'tasks_delivered': 0,
+        'tasks_verified': 0,
+        'challenges_raised': 0,
+        'falsifications_effective': 0,
+        'issues_resolved': 0,
+        'decisions_suggested': 0,
+        'decisions_confirmed': 0,
+        'decisions_with_dissent': 0,
+        'wait': {'count': 0, 'median_s': None, 'total_s': None},
+        'work': {'count': 0, 'median_s': None, 'total_s': None},
+        'verify': {'count': 0, 'median_s': None, 'total_s': None},
+        'verified_test_reports': {'pass': 0, 'fail': 0, 'incomplete': 0, 'total_cases': 0},
+        'adoption': {
+            'adopted_exact': 0, 'adopted_adapted': 0, 'superseded': 0,
+            'not_adopted': 0, 'unverifiable': 0,
+        },
+        'usage': {'status': 'unknown', 'label': '未知（无核实用量回执）'},
+    }
+
+
+def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
+    info = board.get(db, bid)
+    blind_active = bool(info['blind'])
+    # Strictly NEVER read the sealed table; only read published events!
+    events = [dict(r) for r in db.execute(
+        'SELECT seq,actor,kind,body,at FROM events WHERE board=? ORDER BY seq', (bid,)
+    )]
+    jobs = [dict(r) for r in db.execute('SELECT * FROM jobs WHERE board=?', (bid,))]
+    intents = [dict(r) for r in db.execute('SELECT * FROM intents WHERE board=?', (bid,))]
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    task_specs = (
+        dict(db.execute('SELECT task,spec FROM task_specs WHERE board=?', (bid,)))
+        if 'task_specs' in tables else {}
+    )
+    stage_logs = (
+        [dict(r) for r in db.execute(
+            'SELECT id,task,actor,phase,at FROM stage_log WHERE board=? ORDER BY id', (bid,)
+        )]
+        if 'stage_log' in tables else []
+    )
+
+    anomalies = []
+    unverified_excluded = 0
+    missing_stage_history = 0
+
+    roles = {r: _empty_role() for r in ('astra', 'neon', 'user')}
+    role_artifact_versions = {r: set() for r in roles}
+    role_artifact_files = {r: set() for r in roles}
+    role_unverified_files = {r: set() for r in roles}
+    role_wait = {r: [] for r in roles}
+    role_work = {r: [] for r in roles}
+    role_verify = {r: [] for r in roles}
+    role_usage_acc = {r: {'reported': 0, 'events': 0, 'input_tokens': 0, 'output_tokens': 0,
+                          'cached_tokens': 0, 'total_tokens': 0, 'cost_usd': 0.0, 'sources': set()} for r in roles}
+
+    seen_seqs = set()
+    event_by_seq = {}
+    referenced_seqs = set()
+    created_at = None
+    proposal_times = []
+    kind_counts = {}
+    task_events = {}
+    seen_reports = set()
+    extra_unattributed_files = 0
+    rework_tasks = set()
+
+    for ev in events:
+        seq = ev['seq']
+        if seq in seen_seqs:
+            continue
+        seen_seqs.add(seq)
+        body = json.loads(ev['body'])
+        ev['body'] = body
+        event_by_seq[seq] = ev
+        actor = ev['actor']
+        kind = ev['kind']
+        kind_counts[kind] = kind_counts.get(kind, 0) + 1
+
+        if kind == 'created':
+            created_at = ev['at']
+        if kind == 'proposal':
+            proposal_times.append(ev['at'])
+
+        if actor in roles:
+            roles[actor]['events_total'] += 1
+            roles[actor]['events_by_kind'][kind] = roles[actor]['events_by_kind'].get(kind, 0) + 1
+            if kind == 'challenge':
+                roles[actor]['challenges_raised'] += 1
+            elif kind == 'suggested':
+                roles[actor]['decisions_suggested'] += 1
+                if (body.get('dissent') or '').strip():
+                    roles[actor]['decisions_with_dissent'] += 1
+            elif kind == 'confirmed':
+                roles[actor]['decisions_confirmed'] += 1
+                if (body.get('dissent') or '').strip():
+                    roles[actor]['decisions_with_dissent'] += 1
+
+            # Verifiable usage accumulation (only explicit reported usage, deduplicated by seq)
+            if kind not in ('created', 'take', 'renew', 'release'):
+                role_usage_acc[actor]['events'] += 1
+                u = body.get('usage')
+                if isinstance(u, dict) and u:
+                    role_usage_acc[actor]['reported'] += 1
+                    for k in ('input_tokens', 'output_tokens', 'cached_tokens', 'total_tokens'):
+                        if k in u:
+                            role_usage_acc[actor][k] += int(u[k])
+                    if 'cost_usd' in u:
+                        role_usage_acc[actor]['cost_usd'] += float(u['cost_usd'])
+                    if u.get('source'):
+                        role_usage_acc[actor]['sources'].add(u['source'])
+
+        # Track references (for rework and effective falsification attribution)
+        for ref in body.get('refs', []):
+            referenced_seqs.add(ref)
+
+        tname = body.get('task')
+        if tname:
+            trec = task_events.setdefault(tname, {
+                'offered_at': None, 'first_take_at': None, 'last_take_at': None,
+                'deliver_at': None, 'verify_at': None, 'renews': 0, 'releases': 0,
+                'refs': [], 'deliver_actor': None, 'verify_actor': None,
+            })
+            if kind == 'task':
+                trec['offered_at'] = ev['at']
+                trec['refs'] = body.get('refs', [])
+                if any(event_by_seq.get(r, {}).get('kind') in ('deliver', 'challenge') for r in trec['refs']):
+                    rework_tasks.add(tname)
+            elif kind == 'take':
+                if trec['first_take_at'] is None:
+                    trec['first_take_at'] = ev['at']
+                trec['last_take_at'] = ev['at']
+            elif kind == 'renew':
+                trec['renews'] += 1
+            elif kind == 'release':
+                trec['releases'] += 1
+            elif kind == 'deliver':
+                trec['deliver_at'] = ev['at']
+                trec['deliver_actor'] = actor
+            elif kind == 'verify':
+                trec['verify_at'] = ev['at']
+                trec['verify_actor'] = actor
+
+        # Artifacts & verified structured reports (test_report / acceptance_report)
+        for obj in body.get('artifacts', []):
+            copied = json.loads(json.dumps(obj))
+            assets.verify(board.root, board.store, copied, check=True)
+            frozen_ok = bool(copied['files']) and all(
+                f.get('method') != 'reference' and f.get('verified') is True for f in copied['files']
+            )
+            if actor in roles:
+                if frozen_ok:
+                    role_artifact_versions[actor].add((bid, copied['version']))
+                    for f in copied['files']:
+                        role_artifact_files[actor].add((f['path'], f['sha256']))
+                else:
+                    for f in copied['files']:
+                        if f.get('method') == 'reference' or f.get('verified') is not True:
+                            role_unverified_files[actor].add((f['path'], f['sha256']))
+            # Parse verified frozen JSON reports only (never trust tampered/unfrozen/contradictory files)
+            for f in copied['files']:
+                if not f['path'].endswith('.json'):
+                    continue
+                if f.get('method') == 'reference' or not f.get('verified') or not f.get('snapshot'):
+                    unverified_excluded += 1
+                    continue
+                try:
+                    data = json.loads(Path(f['snapshot']).read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                schema = data.get('schema')
+                if schema not in ('v3.test_report.v1', 'v3.acceptance_report.v1'):
+                    continue
+                rkey = (schema, f['sha256'])
+                if rkey in seen_reports:
+                    continue
+                seen_reports.add(rkey)
+                if schema == 'v3.test_report.v1' and actor in roles:
+                    v = (data.get('verdict') or '').lower()
+                    total_cases = int(data.get('total_tests', 0) or 0)
+                    if v == 'pass' and (data.get('zero_tests') or total_cases <= 0):
+                        unverified_excluded += 1
+                        continue
+                    if v in ('pass', 'fail', 'incomplete'):
+                        roles[actor]['verified_test_reports'][v] += 1
+                        roles[actor]['verified_test_reports']['total_cases'] += total_cases
+                elif schema == 'v3.acceptance_report.v1':
+                    extra = data.get('unattributed_changes', {}).get('extra_files', [])
+                    extra_unattributed_files += len(extra)
+                    for c in data.get('candidates', []):
+                        c_actor = c.get('actor')
+                        if c_actor in roles:
+                            c_counts = c.get('counts', {})
+                            for k in roles[c_actor]['adoption']:
+                                roles[c_actor]['adoption'][k] += int(c_counts.get(k, 0))
+
+    # Effective falsification attribution: challenge/evidence cited by later task refs or followed by confirmed decision
+    has_confirmed = kind_counts.get('confirmed', 0) > 0
+    for seq, ev in event_by_seq.items():
+        if ev['actor'] not in roles:
+            continue
+        if ev['kind'] in ('challenge', 'evidence'):
+            if seq in referenced_seqs or (ev['kind'] == 'challenge' and has_confirmed):
+                roles[ev['actor']]['falsifications_effective'] += 1
+
+    # Stage log index (ignore @blind while blind_active to prevent any timing inference)
+    stage_by_task = {}
+    for row in stage_logs:
+        if blind_active and row['task'] == '@blind':
+            continue
+        stage_by_task.setdefault(row['task'], []).append(row)
+
+    # Handoff indexing by task
+    deliveries_by_task = {}
+    transport_counts = {}
+    recovery_count = 0
+    if handoff_rows is not None:
+        for d in handoff_rows:
+            if d['board'] != bid:
+                continue
+            if blind_active and d['task'] == '@blind':
+                continue
+            deliveries_by_task.setdefault(d['task'], []).append(d)
+            if d['recovered_prior']:
+                recovery_count += 1
+            else:
+                st = d['effective_state']
+                transport_counts[st] = transport_counts.get(st, 0) + 1
+    for it in intents:
+        if blind_active and it['task'] == '@blind':
+            continue
+        if handoff_rows is not None and it['task'] not in deliveries_by_task:
+            transport_counts['unsent'] = transport_counts.get('unsent', 0) + 1
+
+    # Per-task funnel & timing
+    task_funnel = {
+        'total': len(jobs), 'file_tasks': 0, 'offered': 0, 'claimed': 0,
+        'working': 0, 'delivered': 0, 'verified': 0, 'expired': 0,
+        'rework_tasks': len(rework_tasks), 'lease_reclaims': 0,
+    }
+    task_rows = []
+    for j in jobs:
+        tname = j['task']
+        rec = j['recipient']
+        state = tracking.job_state(j)
+        spec = json.loads(task_specs.get(tname, '{}'))
+        is_file = bool(spec.get('file_task') or json.loads(j['paths']))
+        if is_file:
+            task_funnel['file_tasks'] += 1
+        if state in task_funnel:
+            task_funnel[state] += 1
+        if j['epoch'] > 1:
+            task_funnel['lease_reclaims'] += 1
+        if rec in roles:
+            roles[rec]['tasks_assigned'] += 1
+            if state in ('delivered', 'verified'):
+                roles[rec]['tasks_delivered'] += 1
+            if state == 'verified':
+                roles[rec]['tasks_verified'] += 1
+
+        tev = task_events.get(tname, {})
+        if state == 'verified' and tname in rework_tasks and rec in roles:
+            roles[rec]['issues_resolved'] += 1
+
+        t_stages = stage_by_task.get(tname, [])
+        first_read = next((s['at'] for s in t_stages if s['phase'] in ('read', 'claimed')), None)
+        if not t_stages and tev.get('offered_at'):
+            missing_stage_history += 1
+        pickup_at = first_read or tev.get('first_take_at')
+        wait_s = _safe_delta(tev.get('offered_at'), pickup_at, anomalies)
+        work_s = _safe_delta(tev.get('last_take_at') or tev.get('first_take_at'), tev.get('deliver_at'), anomalies)
+        verify_s = _safe_delta(tev.get('deliver_at'), tev.get('verify_at'), anomalies)
+
+        if rec in roles:
+            role_wait[rec].append(wait_s)
+            role_work[rec].append(work_s)
+        v_actor = tev.get('verify_actor')
+        if v_actor in roles:
+            role_verify[v_actor].append(verify_s)
+
+        d_list = deliveries_by_task.get(tname, [])
+        active_d = next((x for x in d_list if not x['recovered_prior']), None)
+        task_rows.append({
+            'task': tname,
+            'recipient': rec,
+            'file_task': is_file,
+            'state': state,
+            'epoch': j['epoch'],
+            'rework': tname in rework_tasks,
+            'wait_s': wait_s,
+            'work_s': work_s,
+            'verify_s': verify_s,
+            'transport': active_d['effective_state'] if active_d else ('unknown' if handoff_unreadable else 'none'),
+            'recoveries': sum(1 for x in d_list if x['recovered_prior']),
+        })
+
+    # Finalize per-role aggregates
+    for r in roles:
+        roles[r]['artifacts_frozen_versions'] = len(role_artifact_versions[r])
+        roles[r]['artifacts_frozen_files'] = len(role_artifact_files[r])
+        roles[r]['artifacts_unverified_files'] = len(role_unverified_files[r])
+        roles[r]['wait'] = _summarize_durations(role_wait[r])
+        roles[r]['work'] = _summarize_durations(role_work[r])
+        roles[r]['verify'] = _summarize_durations(role_verify[r])
+        ua = role_usage_acc[r]
+        if ua['reported'] == 0:
+            roles[r]['usage'] = {
+                'status': 'unknown',
+                'reported_events': 0,
+                'total_events': ua['events'],
+                'label': '未知（无核实用量回执）',
+            }
+        else:
+            st = 'reported' if ua['reported'] >= ua['events'] and ua['events'] > 0 else 'partial'
+            roles[r]['usage'] = {
+                'status': st,
+                'reported_events': ua['reported'],
+                'total_events': ua['events'],
+                'input_tokens': ua['input_tokens'],
+                'output_tokens': ua['output_tokens'],
+                'cached_tokens': ua['cached_tokens'],
+                'total_tokens': ua['total_tokens'] or (ua['input_tokens'] + ua['output_tokens']),
+                'cost_usd': round(ua['cost_usd'], 6) if ua['cost_usd'] else None,
+                'sources': sorted(ua['sources']),
+                'label': f'{ua["reported"]}/{ua["events"]} 条含用量回执',
+            }
+
+    if blind_active:
+        blind_info = {'status': 'blind_in_progress', 'revealed': False, 'reveal_seconds': None}
+    elif len(proposal_times) >= 2 and created_at is not None:
+        blind_info = {
+            'status': 'revealed',
+            'revealed': True,
+            'reveal_seconds': _safe_delta(created_at, proposal_times[1], anomalies),
+        }
+    else:
+        blind_info = {'status': 'open', 'revealed': True, 'reveal_seconds': None}
+
+    return {
+        'schema': 'v3.metrics.v1',
+        'project': board.project,
+        'board': bid,
+        'mode': info['mode'],
+        'blind': blind_active,
+        'blind_round': blind_info,
+        'events_total': len(seen_seqs),
+        'events_by_kind': kind_counts,
+        'tasks': task_funnel,
+        'task_details': task_rows,
+        'handoff': {
+            'status': 'unreadable' if handoff_unreadable else ('unavailable' if handoff_rows is None else 'ok'),
+            'transport_counts': transport_counts,
+            'recoveries': recovery_count,
+        },
+        'participants': roles,
+        'data_quality': {
+            'unverified_reports_excluded': unverified_excluded,
+            'missing_stage_history': missing_stage_history,
+            'clock_anomalies': len(anomalies),
+            'unattributed_extra_files_seen': extra_unattributed_files,
+            'scoring_policy': 'no_vanity_score_preserve_falsification',
+        },
+    }
+
+
+def board_metrics(board, bid):
+    """Compute read-only collaboration metrics for a single board in the bound project."""
+    handoff_rows, unreadable = _load_handoff_rows(board, bid)
+    with closing(board.connect()) as db:
+        db.execute('BEGIN')
+        return _collect_board_stats(board, bid, db, handoff_rows, unreadable)
+
+
+def project_metrics(board):
+    """Compute read-only collaboration metrics across all boards in the bound project only."""
+    handoff_rows, unreadable = _load_handoff_rows(board, None)
+    per_board = []
+    with closing(board.connect()) as db:
+        db.execute('BEGIN')
+        ids = [r[0] for r in db.execute('SELECT id FROM boards ORDER BY created DESC')]
+        for bid in ids:
+            per_board.append(_collect_board_stats(board, bid, db, handoff_rows, unreadable))
+
+    agg_roles = {r: _empty_role() for r in ('astra', 'neon', 'user')}
+    for b in per_board:
+        for r, item in b['participants'].items():
+            dst = agg_roles[r]
+            dst['events_total'] += item['events_total']
+            for k, v in item['events_by_kind'].items():
+                dst['events_by_kind'][k] = dst['events_by_kind'].get(k, 0) + v
+            for field in ('artifacts_frozen_versions', 'artifacts_frozen_files', 'artifacts_unverified_files',
+                          'tasks_assigned', 'tasks_delivered', 'tasks_verified', 'challenges_raised',
+                          'falsifications_effective', 'issues_resolved',
+                          'decisions_suggested', 'decisions_confirmed', 'decisions_with_dissent'):
+                dst[field] += item[field]
+            for k in dst['verified_test_reports']:
+                dst['verified_test_reports'][k] += item['verified_test_reports'][k]
+            for k in dst['adoption']:
+                dst['adoption'][k] += item['adoption'][k]
+
+    # Aggregate durations & usage cleanly across boards
+    for r in agg_roles:
+        for bucket in ('wait', 'work', 'verify'):
+            totals = [b['participants'][r][bucket]['total_s'] for b in per_board if b['participants'][r][bucket]['total_s'] is not None]
+            counts = sum(b['participants'][r][bucket]['count'] for b in per_board)
+            medians = [b['participants'][r][bucket]['median_s'] for b in per_board if b['participants'][r][bucket]['median_s'] is not None]
+            agg_roles[r][bucket] = {
+                'count': counts,
+                'median_s': round(median(medians), 2) if medians else None,
+                'total_s': round(sum(totals), 2) if totals else None,
+            }
+        u_items = [b['participants'][r]['usage'] for b in per_board if b['participants'][r]['usage']['status'] != 'unknown']
+        if not u_items:
+            agg_roles[r]['usage'] = {'status': 'unknown', 'label': '未知（无核实用量回执）'}
+        else:
+            rep = sum(x['reported_events'] for x in u_items)
+            tot = sum(b['participants'][r]['usage'].get('total_events', 0) for b in per_board)
+            in_t = sum(x['input_tokens'] for x in u_items)
+            out_t = sum(x['output_tokens'] for x in u_items)
+            c_t = sum(x['cached_tokens'] for x in u_items)
+            t_t = sum(x['total_tokens'] for x in u_items)
+            costs = [x['cost_usd'] for x in u_items if x.get('cost_usd') is not None]
+            agg_roles[r]['usage'] = {
+                'status': 'reported' if tot and rep >= tot else 'partial',
+                'reported_events': rep,
+                'total_events': tot,
+                'input_tokens': in_t,
+                'output_tokens': out_t,
+                'cached_tokens': c_t,
+                'total_tokens': t_t,
+                'cost_usd': round(sum(costs), 6) if costs else None,
+                'label': f'{rep} 条含用量回执',
+            }
+
+    return {
+        'schema': 'v3.project_metrics.v1',
+        'project': board.project,
+        'boards_count': len(per_board),
+        'participants': agg_roles,
+        'boards': per_board,
+    }
+
+
+def _fmt_sec(val):
+    if val is None:
+        return '未知'
+    if val < 60:
+        return f'{val:.1f}s'
+    return f'{val / 60:.1f}m'
+
+
+def _fmt_usage(u):
+    if u.get('status') == 'unknown':
+        return '未知'
+    tok = u.get('total_tokens', 0)
+    cost = f' / ${u["cost_usd"]:.4f}' if u.get('cost_usd') is not None else ''
+    tag = '' if u.get('status') == 'reported' else '（部分）'
+    return f'{tok} tok{cost}{tag}'
+
+
+def render_md(stats):
+    """Render collaboration stats as concise Markdown (safe during blind rounds)."""
+    if stats.get('blind'):
+        return '## 协作统计\n\n盲投进行中（揭示后统计，不泄露未公开提案、耗时或附件信息）。'
+    t = stats['tasks']
+    lines = [
+        '## 协作统计（不按产量打分，保留反例与证伪贡献）',
+        f"- 公开事件: {stats['events_total']} | 任务: {t['total']}（文件任务 {t['file_tasks']} / 已交付 {t['delivered']} / 已复核 {t['verified']} / 返工 {t['rework_tasks']} / 重领 {t['lease_reclaims']}）",
+        f"- 接棒统计: {assets.canonical(stats['handoff']['transport_counts'])}（恢复 {stats['handoff']['recoveries']} 次）",
+        '',
+        '| 参与者 | 事件 | 冻结产物 | 交付/复核 | 反例/有效证伪 | 闭环解决 | 等待/工作耗时(中位) | 核实测试(过/败/缺) | 原样/改写采用 | 可得用量 |',
+        '|---|---:|---:|---:|---:|---:|---|---|---|---|',
+    ]
+    for role in ('astra', 'neon', 'user'):
+        p = stats['participants'][role]
+        tr = p['verified_test_reports']
+        ad = p['adoption']
+        lines.append(
+            f"| {role} | {p['events_total']} | {p['artifacts_frozen_files']} | "
+            f"{p['tasks_delivered']}/{p['tasks_verified']} | {p['challenges_raised']}/{p['falsifications_effective']} | "
+            f"{p['issues_resolved']} | {_fmt_sec(p['wait']['median_s'])}/{_fmt_sec(p['work']['median_s'])} | "
+            f"{tr['pass']}/{tr['fail']}/{tr['incomplete']} | {ad['adopted_exact']}/{ad['adopted_adapted']} | "
+            f"{_fmt_usage(p['usage'])} |"
+        )
+    dq = stats['data_quality']
+    if dq['unverified_reports_excluded'] or dq['clock_anomalies']:
+        lines.append(f"\n> 数据校验提示：已排除未验报告 {dq['unverified_reports_excluded']} 份，时钟异常 {dq['clock_anomalies']} 条。")
+    return '\n'.join(lines)
+
+
+def render_html(stats):
+    """Render collaboration stats as an escaped, CSP-safe HTML section for observer pages."""
+    if stats.get('blind'):
+        return '<section class="stats"><b>协作统计</b><p>盲投进行中（揭示后统计，不泄露未公开提案、耗时或附件信息）。</p></section>'
+    t = stats['tasks']
+    rows_html = []
+    for role in ('astra', 'neon', 'user'):
+        p = stats['participants'][role]
+        tr = p['verified_test_reports']
+        ad = p['adoption']
+        rows_html.append(
+            '<tr>'
+            f'<td>{escape(role)}</td>'
+            f'<td>{p["events_total"]}</td>'
+            f'<td>{p["artifacts_frozen_files"]}</td>'
+            f'<td>{p["tasks_delivered"]}/{p["tasks_verified"]}</td>'
+            f'<td>{p["challenges_raised"]}/{p["falsifications_effective"]}</td>'
+            f'<td>{p["issues_resolved"]}</td>'
+            f'<td>{escape(_fmt_sec(p["wait"]["median_s"]))} / {escape(_fmt_sec(p["work"]["median_s"]))}</td>'
+            f'<td>{tr["pass"]}/{tr["fail"]}/{tr["incomplete"]}</td>'
+            f'<td>{ad["adopted_exact"]}/{ad["adopted_adapted"]}</td>'
+            f'<td>{escape(_fmt_usage(p["usage"]))}</td>'
+            '</tr>'
+        )
+    summary = (
+        f"公开事件 {stats['events_total']} · 任务 {t['total']}（文件 {t['file_tasks']} / 已复核 {t['verified']} / 返工 {t['rework_tasks']}）"
+        f" · 恢复 {stats['handoff']['recoveries']} 次 · 不按产量打分，保留证伪贡献"
+    )
+    return (
+        '<section class="stats">'
+        f'<b>协作统计</b> <small>{escape(summary)}</small>'
+        '<table><thead><tr>'
+        '<th>角色</th><th>事件</th><th>产物</th><th>交付/复核</th><th>反例/证伪</th>'
+        '<th>解决</th><th>等待/工作</th><th>核实测试</th><th>原样/改写</th><th>用量</th>'
+        '</tr></thead><tbody>' + ''.join(rows_html) + '</tbody></table>'
+        '</section>'
+    )
