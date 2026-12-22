@@ -68,3 +68,7 @@ python3 -B v3_admin.py config
 | `v3_handoff.py`、`v3_receiver.py` | 单次接棒、文件任务主服务路由、只读接收端受控落盘 |
 | `v3_admin.py`、`v3_project.py`、`v3_bind.py` | 本机管理、环境初始化、隔离测试、自动验收与统计 CLI |
 | `v3/doctor.py`、`test_*.py` | 三路 stdio MCP 集成检查与离线合成回归测试 |
+
+## 许可证
+
+本项目采用 [Apache License 2.0](LICENSE)。
