@@ -46,7 +46,8 @@ def client(name=NAME):
         else:raise RuntimeError('未发现该服务的全部工具')
         print('Codex MCP tools',sorted(servers[0]['tools']))
         def call(tool,**kwargs):
-            kwargs.setdefault('project_id',json.loads((ROOT/'BOARD.json').read_text())['project_id'])
+            if 'project_id' not in kwargs:
+                kwargs['project_id']=json.loads((ROOT/'BOARD.json').read_text())['project_id']
             obj=rpc('mcpServer/tool/call',threadId=tid,server=name,tool=tool,arguments=kwargs)
             if obj.get('isError'):raise ValueError(obj['content'][0]['text'][:200])
             value=json.loads(obj['content'][0]['text'])

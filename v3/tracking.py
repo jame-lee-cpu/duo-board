@@ -91,11 +91,12 @@ def records(board,bid):
                  check_approval_after=at+45 if waiting else 0)
         row.update(route=d.get('route','legacy') if d else None,
                    reason=d.get('reason') if d else None,
+                   continuation=d.get('continuation') if d and not info['blind'] else None,
                    usage=d.get('usage') if d and not info['blind'] else None)
         row['hint']=''
         if phase in ('revealed','delivered','verified'):pass
         elif waiting and now>=at+45:row['hint']='未收到读取回执，请检查接收窗口和审批'
-        elif state in ('unknown','unconfirmed','queued_only'):row['hint']='先核对原会话，勿重复派发'
+        elif state in ('unknown','unconfirmed','queued_only') and phase in ('','offered'):row['hint']='先核对原会话，勿重复派发'
         elif state in ('unsent','failed','expired','cancelled') and phase in ('','offered'):row['hint']='未送达，可明确恢复'
         elif phase in ('reading','read','research','ready','working','claimed') and at and now-at>=180:row['hint']='进度已超过三分钟未更新，请检查接收窗口是否正等待提交审批'
         result.append(row)

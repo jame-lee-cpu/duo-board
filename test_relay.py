@@ -218,3 +218,32 @@ class Relay(TestCase):
         raw=dict(event='result',result=dict(status='ERROR',num_turns=0,error='EOF',usage=dict(total_tokens=0)))
         stream=json.dumps(dict(event='step_update'))+'\n'+json.dumps(raw)
         self.assertEqual(receipts.parse_agy(stream,'',1)[0],'unconfirmed')
+
+    def test_reconcile_requires_bound_read_and_exactly_one_result(self):
+        uid=h.enqueue(self.home,self.a,'b','t','neon',via='agy')
+        denied=dict(event='result',result=dict(status='SUCCESS',denied_actions=[dict(action='command')],usage=dict(total_tokens=17)))
+        proc=Mock(return_value=SimpleNamespace(stdout=json.dumps(denied),stderr='',returncode=0))
+        self.assertEqual(h.deliver(self.home,uid,'neon',proc),'unconfirmed')
+        self.assertEqual(h.show(self.home,self.a)['deliveries'][0]['reason'],'permission_command')
+        args=dict(project_id=self.a.project,board_id='b',focus='t',delivery=uid)
+        read=dict(event='step_update',step_update=dict(state='DONE',tool_name='call_mcp_tool',
+            tool_info=dict(parameters=dict(ServerName='astra_neon_board',ToolName='board_read',Arguments=args))))
+        result=dict(event='result',result=dict(status='SUCCESS',usage=dict(total_tokens=24)))
+        f=self.root/'receipt'
+        def write(*rows):f.write_text('\n'.join(map(json.dumps,rows)))
+        write(read,result)
+        with self.assertRaises(ValueError):h.reconcile(self.home,self.a,uid,f)
+        self.n.claim('b','a','t')
+        self.n.post('b','b','deliver','ok',task='t',epoch=1)
+        args['delivery']='wrong'
+        write(read,result)
+        with self.assertRaises(ValueError):h.reconcile(self.home,self.a,uid,f)
+        args['delivery']=uid
+        write(read,result,result)
+        with self.assertRaises(ValueError):h.reconcile(self.home,self.a,uid,f)
+        write(read,result)
+        for _ in range(2):h.reconcile(self.home,self.a,uid,f)
+        stats=metrics.board_metrics(self.a,'b')['observed_usage']
+        self.assertEqual(stats['agy_resume']['totals']['total_tokens'],24)
+        self.assertEqual(stats['agy']['totals']['total_tokens'],17)
+        proc.assert_called_once()

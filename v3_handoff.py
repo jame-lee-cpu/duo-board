@@ -153,7 +153,8 @@ def _pointer(d,service,*,file_task=False):
 
 def agy_turn(home,board,d,is_file,execute):
     executable=shutil.which('agy') or str(Path.home()/'.local/bin/agy')
-    msg=pointer(d,home,file_task=is_file)
+    msg=('第一步直接用 call_mcp_tool 调 board_read，不运行命令或检查目录。仅使用白板和获授权的内置文件工具，不执行终端命令。'
+         +pointer(d,home,file_task=is_file))
     service='astra_neon_inbox' if '仅用 astra_neon_inbox' in msg else 'astra_neon_board'
     rules=['mcp('+service+'/'+name+')' for name in ('board_read','board_post','board_claim')]
     with tempfile.TemporaryDirectory(prefix='duo-receive-') as temp:
@@ -290,7 +291,7 @@ def show(home,board):
                 if x['board'] not in views:
                     views[x['board']]={v['task']:v for v in tracking.records(board,x['board'])}
                 v=views[x['board']][x['task']]
-                row.update(phase=v['phase'],note=v['note'],hint=v['hint'],route=v.get('route'),reason=v.get('reason'),usage=v.get('usage'))
+                row.update(phase=v['phase'],note=v['note'],hint=v['hint'],route=v.get('route'),reason=v.get('reason'),usage=v.get('usage'),continuation=v.get('continuation'))
                 row['task_state']=job(board,x['board'],x['task'])['state']
             except (KeyError,ValueError):row['task_state']='unknown'
             records.append(row)
@@ -321,6 +322,21 @@ def wake(home,board,bid,task,role,recover=False,via=None):
     return dict(id=uid,recipient=role,route=receipts.route(row),
                 status='scheduled' if state in ('pending','cli_pending','sending') else state)
 
+def reconcile(home,board,uid,receipt):
+    # Recovery can acknowledge an actual delivery; never grant a second wake.
+    with closing(database(home)) as db,db:
+        row=db.execute('SELECT * FROM deliveries WHERE id=? AND project=?',(uid,board.project)).fetchone()
+        check(row and receipts.route(row)=='agy' and row['state']=='unconfirmed','只能对账当前未确认的 CLI 交接')
+        check(job(board,row['board'],row['task'])['state'] in ('delivered','verified','revealed'),'尚无实际交付')
+        with Path(receipt).open(encoding='utf8') as stream:
+            usage=receipts.resume_usage(stream,row)
+        raw=assets.canonical(usage)
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('INSERT OR IGNORE INTO continuations VALUES(?,?)',(uid,raw))
+        check(db.execute('SELECT usage FROM continuations WHERE id=?',(uid,)).fetchone()[0]==raw,'该交接已有不同续接回执')
+    board.export(row['board'])
+
+
 def stage(home):
     here=Path(__file__).resolve().parent
     side=Path.home()/'.gemini/config/sidecars/astra-neon-handoff'
@@ -341,12 +357,13 @@ def stage(home):
 if __name__=='__main__':
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['bind','unbind','status','send','stage','listen','receive','enable-cli','disable-cli','switch'])
+    p.add_argument('action',choices=['bind','unbind','status','send','stage','listen','receive','enable-cli','disable-cli','switch','reconcile'])
     p.add_argument('--root',type=Path,default=Path.cwd())
     p.add_argument('--to',choices=['astra','neon'])
     p.add_argument('--via',choices=['desktop','agy'])
     p.add_argument('--session')
     p.add_argument('--uid')
+    p.add_argument('--receipt',type=Path)
     p.add_argument('--board')
     group=p.add_mutually_exclusive_group()
     group.add_argument('--task',type=key)
@@ -362,7 +379,10 @@ if __name__=='__main__':
         if a.action=='stage':print(stage(HOME));sys.exit()
         if a.action=='listen':listen(HOME);sys.exit()
         board=projects.local(HOME,a.root)
-        if a.action in ('enable-cli','disable-cli'):
+        if a.action=='reconcile':
+            if not a.uid or not a.receipt:p.error('需要 --uid 与 --receipt')
+            reconcile(HOME,board,a.uid,a.receipt)
+        elif a.action in ('enable-cli','disable-cli'):
             with closing(database(HOME)) as db,db:
                 if a.action=='enable-cli':
                     db.execute('INSERT OR IGNORE INTO cli_optin VALUES(?)',(board.project,))
