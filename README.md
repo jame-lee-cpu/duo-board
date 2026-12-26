@@ -86,3 +86,5 @@ python3 -B v3_admin.py config
 ## 许可证
 
 本项目采用 [Apache License 2.0](LICENSE)。
+
+[协作边界与对照实验设计](DESIGN.md)
