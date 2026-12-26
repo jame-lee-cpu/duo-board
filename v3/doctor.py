@@ -120,6 +120,17 @@ async def main():
             flease=await call(n,'board_claim',**bid,request_id='main-file-take',task='filejob',paths=['sample.txt'],outputs=['cand2.py'])
             (first_project.root/'cand2.py').write_text('print(456)')
             await call(n,'board_post',**bid,request_id='main-file-done',kind='deliver',text='file ok',artifacts=['cand2.py'],task='filejob',epoch=flease['epoch'])
+            issue=dict(kind='issue',text='regression',detail=dict(id='Q1',state='open'))
+            await call(scoped,'board_post',True,**bid,request_id='blocked-issue',**issue)
+            opened=await call(a,'board_post',**bid,request_id='issue',**issue)
+            assert opened['version']==1
+            await call(a,'board_post',**bid,request_id='review',kind='verify',task='reply',epoch=lease['epoch'],
+                       verdict='changes_requested',text='needs another pass')
+            receipt=await call(n,'board_read',**bid,status_only=True)
+            assert receipt['stats']['reviews']['changes_requested']==1
+            await call(scoped,'board_read',True,**bid,recall='anything')
+            await call(a,'board_post',True,**bid,request_id='no-approval',kind='memory',text='approve',
+                       detail=dict(id='X',action='approve',version=1))
             projects.disable(home,another)
             await call(n,'board_list',True,project_id=second.project)
             print('PASS: three stdio servers, scoped review, six tools, recovery, status, candidate outputs, blind reveal, read ack, retained file, claim, verification, reverse')

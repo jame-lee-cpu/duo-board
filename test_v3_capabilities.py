@@ -177,9 +177,9 @@ class FileTaskHandoffTests(TestCase):
         with patch('v3.core.time.time', return_value=2000.0):
             lease1 = self.n.claim('b1', 'exp-take1', 'exp1', paths=['orig.py'], outputs=['exp_cand.py'], ttl=10)
             self.assertEqual(lease1['epoch'], 1)
-            # Another file task overlapping orig.py cannot enqueue while lease is active
+            # Concurrent readers are allowed; the same output must remain exclusive.
             self.a.post('b1', 'ov-t', 'task', 'overlap', task='ov1', to='neon',
-                        paths=['orig.py'], outputs=['ov_cand.py'])
+                        paths=['orig.py'], outputs=['exp_cand.py'])
             with self.assertRaisesRegex(ValueError, '其他任务占用'):
                 h.enqueue(self.home, self.a, 'b1', 'ov1', 'neon')
         # After lease expiry, epoch 1 deliver is rejected, epoch 2 re-claim succeeds
@@ -520,7 +520,7 @@ class PatchVerifyTests(TestCase):
         src_root = Path(__file__).resolve().parent
         mini_manifest = [
             'v3/__init__.py', 'v3/assets.py', 'v3/core.py', 'v3/storage.py', 'v3/tracking.py',
-            'v3/metrics.py', 'v3/sandbox.py', 'v3/patch_verify.py', 'test_board_v3.py',
+            'v3/decisions.py', 'v3/memory.py', 'v3/metrics.py', 'v3/sandbox.py', 'v3/patch_verify.py', 'test_board_v3.py',
         ]
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -634,8 +634,8 @@ class CollaborationMetricsTests(TestCase):
         st = metrics.board_metrics(self.a, 'b2')
         neon = st['participants']['neon']
         self.assertEqual(neon['challenges_raised'], 1)
-        self.assertEqual(neon['falsifications_effective'], 1)
-        self.assertEqual(neon['issues_resolved'], 1)
+        self.assertEqual(neon['falsifications_effective'], 0)
+        self.assertEqual(neon['issues_resolved'], 0)
         self.assertEqual(neon['wait']['median_s'], 30.0)
         self.assertEqual(neon['work']['median_s'], 60.0)
         self.assertEqual(st['participants']['astra']['verify']['median_s'], 30.0)

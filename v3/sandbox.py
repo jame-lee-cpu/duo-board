@@ -15,6 +15,11 @@ from .core import check
 CORE_MANIFEST = (
     'v3/__init__.py',
     'v3/assets.py',
+    'v3/decisions.py',
+    'v3/holdout.py',
+    'v3/memory.py',
+    'test_workflow.py',
+    'test_memory.py',
     'v3/codex_probe.py',
     'v3/core.py',
     'v3/doctor.py',

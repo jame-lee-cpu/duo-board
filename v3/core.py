@@ -8,7 +8,7 @@ import re
 import sqlite3
 import tempfile
 import time
-from . import assets, metrics, tracking
+from . import assets, metrics, tracking, decisions, memory
 
 ROLES=('astra','neon')
 KINDS=('proposal','message','challenge','idea','evidence','task','progress','deliver','verify')
@@ -43,6 +43,22 @@ def atomic(path,text):
 def overlap(a,b):
     return a==b or a.startswith(b+'/') or b.startswith(a+'/')
 
+def check_locks(db, paths, outputs, shared):
+    """Only new file contracts share baseline reads. Legacy locks remain exclusive."""
+    requested={assets.path_key(x):shared for x in paths}
+    requested.update({assets.path_key(x):False for x in outputs})
+    for row in db.execute("""SELECT j.paths,s.spec FROM jobs j LEFT JOIN task_specs s
+            ON j.board=s.board AND j.task=s.task
+            WHERE j.state IN ('claimed','working') AND j.expires>?""",(time.time(),)):
+        spec=json.loads(row[1] or '{}')
+        readers={assets.path_key(x) for x in spec.get('paths',[])} if spec.get('shared_reads') else set()
+        for path in json.loads(row[0]):
+            old=assets.path_key(path)
+            for name,read in requested.items():
+                if read and old==name and old in readers:continue
+                check(not overlap(name,old),'其他任务占用该文件或目录')
+
+
 class Board:
     def __init__(self,home,root,actor):
         check(actor in (*ROLES,'user'),'角色无效')
@@ -57,9 +73,12 @@ class Board:
         self.store.mkdir(mode=0o700,parents=True,exist_ok=True)
         check(not self.home.is_relative_to(self.root) and self.store.resolve()==self.store,'白板存储必须与项目隔离')
         self.database=self.home/'board.sqlite'
-        with closing(self.connect()) as db:
+        # Serialize first WAL migration across CLI and desktop processes.
+        import fcntl
+        with (self.home/'.schema.lock').open('a') as lock, closing(self.connect()) as db:
+            fcntl.flock(lock,fcntl.LOCK_EX)
             db.execute('PRAGMA journal_mode=WAL')
-            db.executescript(SCHEMA+tracking.SCHEMA)
+            db.executescript(SCHEMA+tracking.SCHEMA+memory.SCHEMA)
 
     def connect(self):
         db=sqlite3.connect(self.database,timeout=10,isolation_level=None)
@@ -114,7 +133,7 @@ class Board:
             return dict(blind=blind)
         return self.write(board,request_id,'create',[topic,mode,blind],apply)
 
-    def post(self,board,request_id,kind,text,artifacts=None,pin=False,to=None,task=None,epoch=None,*,wake=False,first=False,refs=None,paths=None,outputs=None,usage=None):
+    def post(self,board,request_id,kind,text,artifacts=None,pin=False,to=None,task=None,epoch=None,*,wake=False,first=False,refs=None,paths=None,outputs=None,usage=None,verdict=None,edition=None):
         check(kind in KINDS,'卡片类型无效')
         content(text)
         artifact_paths=artifacts or []
@@ -148,6 +167,14 @@ class Board:
             check(bool(clean_usage),'用量回执不能为空')
             payload.extend(['usage',clean_usage])
         body={'text':text}
+        if verdict is not None:
+            check(kind=='verify' and verdict in decisions.OUTCOMES,'无效验收结论')
+            payload.extend(['verdict',verdict])
+            body['verdict']=verdict
+        if edition is not None:
+            check(kind in ('verify','evidence') and edition in ('candidate','integrated','release'),'无效产物阶段')
+            payload.extend(['edition',edition])
+            body['edition']=edition
         if refs:body['refs']=refs
         if clean_usage:body['usage']=clean_usage
         task_spec={}
@@ -165,7 +192,7 @@ class Board:
                 rel=assets.relative(n)
                 check(rel.suffix.lower()[1:] in assets.TYPES,'候选输出类型不受支持')
                 check(assets.base_hash(self.root,n) is None,'候选输出必须使用全新路径')
-            return dict(file_task=True,paths=list(task_paths),outputs=list(task_outputs),offer_base=offer_base)
+            return dict(file_task=True,shared_reads=True,paths=list(task_paths),outputs=list(task_outputs),offer_base=offer_base)
         def intent(db,name,peer):
             if wake:
                 db.execute('INSERT INTO intents VALUES(?,?,?,?,?)',(board,name,peer,request_id,time.time()))
@@ -190,6 +217,12 @@ class Board:
                 jspec=self._spec(db,board,task)
                 check(not self.text_only or not (json.loads(job['paths']) or jspec.get('file_task')),'收件入口不能修改文件租约任务')
                 if kind=='verify':
+                    hold=db.execute("SELECT 1 FROM events WHERE board=? AND kind='holdout' AND json_extract(body,'$.task')=?",(board,task)).fetchone()
+                    if hold:
+                        check(verdict is not None,'隐藏验收任务必须明确复核结论')
+                        if verdict=='accepted':
+                            last=db.execute("SELECT body FROM events WHERE board=? AND kind='holdout_result' AND json_extract(body,'$.task')=? AND json_extract(body,'$.epoch')=? ORDER BY seq DESC LIMIT 1",(board,task,epoch)).fetchone()
+                            check(last and json.loads(last[0])['verdict']=='pass','缺少对应交付的隐藏验收通过回执')
                     check(job['state']=='delivered' and self.actor!=job['holder'] and epoch==job['epoch'],'只能核验对方已交付的指定版本')
                 else:
                     self.holds(job,epoch)
@@ -269,7 +302,6 @@ class Board:
             eff_paths=list(paths)
             eff_outputs=list(outputs)
             eff_locked=list(locked)
-            eff_normalized=list(normalized)
             if action=='take':
                 check(job['state']=='offered' or (job['state'] in ('claimed','working') and job['expires']<=time.time()),'任务已被认领或完成')
                 if is_file_task:
@@ -282,9 +314,7 @@ class Board:
                     eff_paths=list(spec_paths)
                     eff_outputs=list(spec_outputs)
                     eff_locked=eff_paths+eff_outputs
-                    eff_normalized=[assets.path_key(n) for n in eff_locked]
-                for row in db.execute("SELECT paths FROM jobs WHERE state IN ('claimed','working') AND expires>?",(time.time(),)):
-                    check(not any(overlap(a,assets.path_key(b)) for a in eff_normalized for b in json.loads(row[0])),'其他任务占用该文件或目录')
+                check_locks(db,eff_paths,eff_outputs,spec.get('shared_reads',False))
                 for n in eff_outputs:
                     check(assets.base_hash(self.root,n) is None,'候选输出必须使用全新路径')
                 base={p:assets.base_hash(self.root,p) for p in eff_paths}

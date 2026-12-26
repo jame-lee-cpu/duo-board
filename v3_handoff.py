@@ -16,7 +16,7 @@ import uuid
 if __name__=='__main__':sys.path.insert(0,str(Path(__file__).resolve().parent))
 from v3 import assets,projects,tracking
 import threading
-from v3.core import check,key,atomic,overlap
+from v3.core import check,key,atomic,check_locks
 
 HOME=Path.home()/'.local/share/astra-neon-board'
 LIMIT=180
@@ -63,10 +63,8 @@ def preflight_file_task(board,bid,task,current=None):
         check(assets.base_hash(board.root,p)==expected,'基线文件已变更，拒绝自动派发')
     for n in spec.get('outputs',[]):
         check(assets.base_hash(board.root,n) is None,'候选输出已存在，拒绝自动派发')
-    normalized=[assets.path_key(x) for x in spec.get('paths',[])+spec.get('outputs',[])]
     with closing(board.connect()) as db:
-        for row in db.execute("SELECT paths FROM jobs WHERE state IN ('claimed','working') AND expires>?",(time.time(),)):
-            check(not any(overlap(a,assets.path_key(b)) for a in normalized for b in json.loads(row[0])),'其他任务占用该文件或目录')
+        check_locks(db,spec.get('paths',[]),spec.get('outputs',[]),spec.get('shared_reads',False))
     return True
 
 def enqueue(home,board,bid,task,role,recover=False):

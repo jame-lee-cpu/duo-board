@@ -88,7 +88,8 @@ def records(board,bid):
                  expires=j['expires'] if j and j['state'] in ('claimed','working') else 0,
                  check_approval_after=at+45 if waiting else 0)
         row['hint']=''
-        if waiting and now>=at+45:row['hint']='未收到读取回执，请检查接收窗口和审批'
+        if phase in ('revealed','delivered','verified'):pass
+        elif waiting and now>=at+45:row['hint']='未收到读取回执，请检查接收窗口和审批'
         elif state in ('unknown','unconfirmed','queued_only'):row['hint']='先核对原会话，勿重复派发'
         elif state in ('unsent','failed','expired','cancelled') and phase in ('','offered'):row['hint']='未送达，可明确恢复'
         elif phase in ('read','research','ready','working','claimed') and at and now-at>=180:row['hint']='进度已超过三分钟未更新，请检查接收窗口是否正等待提交审批'

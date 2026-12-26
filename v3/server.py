@@ -8,7 +8,7 @@ from typing import Optional
 from contextlib import closing
 from mcp.server.fastmcp import FastMCP
 from v3.core import Board
-from v3 import metrics,projects,tracking
+from v3 import metrics,projects,tracking,decisions,memory
 
 def server(board=None,*,home=None,role=None,review_project=None):
     def bound(project_id):
@@ -42,9 +42,13 @@ def server(board=None,*,home=None,role=None,review_project=None):
             result['handoff']={k:live[k] for k in ['endpoints','sidecar_live','astra_native']}
         return result
     @app.tool(structured_output=False)
-    def board_read(project_id:str,board_id:str,since:int=0,ack:Optional[int]=None,verify:bool=False,limit:int=32,focus:Optional[str]=None,delivery:Optional[str]=None,stage:Optional[str]=None,note:str='',status_only:bool=False)->dict:
-        """status_only=true returns current progress without replay or marking read. Read after since. Ack only a returned contiguous through. focus=task ID or @blind acknowledges reading, not claiming. Optional stage research/ready/blocked with short note (no notes during blind)."""
+    def board_read(project_id:str,board_id:str,since:int=0,ack:Optional[int]=None,verify:bool=False,limit:int=32,focus:Optional[str]=None,delivery:Optional[str]=None,stage:Optional[str]=None,note:str='',status_only:bool=False,recall:Optional[str]=None)->dict:
+        """Main only: recall=query searches approved lessons separately outside blind rounds. status_only=true returns current progress without replay or marking read. Read after since. Ack only a returned contiguous through. focus=task ID or @blind acknowledges reading, not claiming. Optional stage research/ready/blocked with short note (no notes during blind)."""
         current=bound(project_id)
+        if recall is not None:
+            if review_project or any((status_only,focus,stage,delivery,note,since,verify,ack is not None)):
+                raise ValueError('只可在主服务单独检索项目经验')
+            return dict(project=current.project,board=board_id,memory=memory.recall(current,board_id,recall,include_stale=False))
         if status_only:
             if any((focus,delivery,stage,note,since,verify,ack is not None)):raise ValueError('进度查询不能同时确认已读或写回进度')
             return dict(project=project_id,role=current.actor,board=board_id,handoff=tracking.records(current,board_id),
@@ -69,11 +73,19 @@ def server(board=None,*,home=None,role=None,review_project=None):
         if review_project and (paths or outputs):raise ValueError("限评审入口禁止文件认领")
         return bound(project_id).claim(board_id,request_id,task,action,paths,ttl,epoch,outputs)
     @app.tool(structured_output=False)
-    def board_post(project_id:str,board_id:str,request_id:str,kind:str,text:str,artifacts:Optional[list[str]]=None,pin:bool=False,to:Optional[str]=None,task:Optional[str]=None,epoch:Optional[int]=None,wake:bool=False,first:bool=False,refs:Optional[list[int]]=None,recover:bool=False,paths:Optional[list[str]]=None,outputs:Optional[list[str]]=None,usage:Optional[dict]=None)->dict:
-        """proposal/message/challenge/idea/evidence or task (task ID, to astra/neon; optional paths/outputs for file tasks), progress/deliver/verify (task, epoch). Artifacts: approved relative paths. Only with explicit user authorization, wake=true on first blind proposal or task dispatches one peer model turn. Never on replies. Set first=true for blind proposals. Task refs selects published event IDs in place of last 12. recover=true only for explicitly authorized, certainly unsent duplicate. Request IDs unique per project and role."""
+    def board_post(project_id:str,board_id:str,request_id:str,kind:str,text:str,artifacts:Optional[list[str]]=None,pin:bool=False,to:Optional[str]=None,task:Optional[str]=None,epoch:Optional[int]=None,wake:bool=False,first:bool=False,refs:Optional[list[int]]=None,recover:bool=False,paths:Optional[list[str]]=None,outputs:Optional[list[str]]=None,usage:Optional[dict]=None,detail:Optional[dict]=None,verdict:Optional[str]=None,edition:Optional[str]=None)->dict:
+        """proposal/message/challenge/idea/evidence or task (task ID, to astra/neon; optional paths/outputs for file tasks), progress/deliver/verify (task, epoch). Artifacts: approved relative paths. Only with explicit user authorization, wake=true on first blind proposal or task dispatches one peer model turn. Never on replies. Set first=true for blind proposals. Task refs selects published event IDs in place of last 12. recover=true only for explicitly authorized, certainly unsent duplicate. Request IDs unique per project and role. Main: verify verdict=accepted/changes_requested/rejected/inconclusive, edition=candidate/integrated/release. issue detail={id,version,state,refs}; memory detail={action,id,version,scope,refs}."""
         current=bound(project_id)
         if review_project and (wake or recover or artifacts or pin or refs or to or paths or outputs or kind not in ('proposal','progress','deliver','challenge','message','idea','evidence')):
             raise ValueError('限评审入口禁止唤醒、发任务、传文件或决议')
+        if kind in ('issue','memory'):
+            if review_project or not isinstance(detail,dict) or any((wake,first,pin,recover,artifacts,to,task,refs,paths,outputs,usage,verdict,edition,epoch is not None)):
+                raise ValueError('只允许主服务传入 text 和 detail')
+            if kind=='issue':
+                return decisions.issue(current,board_id,request_id,text,detail)
+            return memory.write(current,board_id,request_id,dict(detail,text=text))
+        if detail is not None or (review_project and (edition or verdict)):
+            raise ValueError('附加字段不适用')
         if wake and (not home or kind not in ('task','proposal') or os.environ.get('DUO_CHILD')):
             raise ValueError('仅发起方可按用户授权唤醒首投或任务')
         if recover and not wake:raise ValueError('恢复需显式 wake')
@@ -81,7 +93,7 @@ def server(board=None,*,home=None,role=None,review_project=None):
             with closing(current.connect()) as db:
                 if not db.execute('SELECT 1 FROM intents WHERE board=? AND request=? AND recipient<>?',(board_id,request_id,current.actor)).fetchone():
                     raise ValueError('没有本次派发意图')
-        result=current.post(board_id,request_id,kind,text,artifacts,pin,to,task,epoch,wake=wake,first=first,refs=refs,paths=paths,outputs=outputs,usage=usage)
+        result=current.post(board_id,request_id,kind,text,artifacts,pin,to,task,epoch,wake=wake,first=first,refs=refs,paths=paths,outputs=outputs,usage=usage,verdict=verdict,edition=edition)
         if wake and (kind=='task' or result.get('sealed')):
             target=task if kind=='task' else '@blind'
             if result.get('duplicate') and not recover:

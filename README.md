@@ -14,7 +14,17 @@ python3 -B v3_admin.py test --source . --include-demo --no-doctor --format md
 - `demo.py` 在临时目录模拟盲投揭示、提出反例、显式文件任务认领、冻结产物与测试回执交付、复核和用户确认决议，仅把查看副本写入 `demo-output/`（再次运行前请先移走该目录）。
 - `v3_admin.py test` 从显式源码清单构建干净临时目录与隔离 `HOME`，运行单元测试和演示。装好 MCP 依赖后移除 --no-doctor 可增加三路 stdio 集成检查。Python 网络保护仅用于降低意外联网风险，不能隔离恶意代码。
 
-## 四项核心工程能力
+## 从独立开发到下次复用
+
+| 阶段 | 能做什么 | 验证依据 |
+|---|---|---|
+| 并行 | 开发者写候选，另一方在交换区外封存隐藏测试 | 必须先封存后交付，验收只取冻结版本 |
+| 复核 | 问题逐项证实、反驳、延期或重开 | 复核结论与动作分开。关闭问题需关联通过的修复 |
+| 留存 | 从同板事件提议经验，在下一块公开板检索 | 用户批准，校验文件锚点，记录复用原因，允许停用 |
+
+运行演示后打开 `demo-output/offline-demo.html` 查看实测回执，`demo-output/next.md` 展示另一块板的复用记录。详见 [操作手册第 7–9 节](OPERATIONS.md#7-并行开发与隐藏验收)。
+
+## 基础工程能力
 
 1. **文件任务显式自动接棒**
    - `board_post(kind="task", paths=[...], outputs=[...])` 在建卡时即声明只读基线与独占全新输出路径，并冻结派发基线哈希（`offer_base`）。
@@ -68,6 +78,10 @@ python3 -B v3_admin.py config
 | `v3_handoff.py`、`v3_receiver.py` | 单次接棒、文件任务主服务路由、只读接收端受控落盘 |
 | `v3_admin.py`、`v3_project.py`、`v3_bind.py` | 本机管理、环境初始化、隔离测试、自动验收与统计 CLI |
 | `v3/doctor.py`、`test_*.py` | 三路 stdio MCP 集成检查与离线合成回归测试 |
+
+## 兼容说明
+
+主入口保留六个工具。新问题与经验操作在 board_post 中指定 kind 和 detail。统计升级为 v3.metrics.v2，旧记录不需要重写。原先依靠引用推测的贡献已撤销。历史 verified 没有明确结论时归入 unspecified。升级后请重新加载 MCP 服务。
 
 ## 许可证
 

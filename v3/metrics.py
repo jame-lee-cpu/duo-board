@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 from statistics import median
-from . import assets, tracking
+from . import assets, tracking, decisions
 
 
 def _safe_delta(start, end, anomalies):
@@ -36,7 +36,8 @@ def _load_handoff_rows(board, bid=None):
     rows = []
     seen_ids = set()
     try:
-        with closing(sqlite3.connect(route.as_uri() + '?mode=ro', uri=True, timeout=0.5)) as db:
+        with closing(sqlite3.connect(route.as_uri() + '?mode=rw', uri=True, timeout=0.5)) as db:
+            db.execute("PRAGMA query_only=ON")
             db.row_factory = sqlite3.Row
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for tbl, is_prev in (('deliveries', False), ('previous_deliveries', True)):
@@ -74,6 +75,7 @@ def _empty_role():
         'challenges_raised': 0,
         'falsifications_effective': 0,
         'issues_resolved': 0,
+        'reviews_written': 0, 'tests_sealed': 0, 'issues_reported': 0,
         'decisions_suggested': 0,
         'decisions_confirmed': 0,
         'decisions_with_dissent': 0,
@@ -126,12 +128,14 @@ def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
 
     seen_seqs = set()
     event_by_seq = {}
-    referenced_seqs = set()
     created_at = None
     proposal_times = []
     kind_counts = {}
     task_events = {}
     seen_reports = set()
+    editions = {}
+    outcomes = dict.fromkeys((*decisions.OUTCOMES, 'unspecified'),0)
+    holdouts = {}
     extra_unattributed_files = 0
     rework_tasks = set()
 
@@ -155,6 +159,14 @@ def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
         if actor in roles:
             roles[actor]['events_total'] += 1
             roles[actor]['events_by_kind'][kind] = roles[actor]['events_by_kind'].get(kind, 0) + 1
+            if kind == 'holdout':
+                roles[actor]['tests_sealed'] += 1
+                holdouts[body['task']] = dict(reviewer=actor,status='sealed',seq=seq)
+            if kind == 'holdout_result':
+                holdouts[body['task']] = dict(reviewer=actor,status=body['verdict'],tests=body['tests'],seq=seq)
+            if kind == 'verify':
+                roles[actor]['reviews_written'] += 1
+                outcomes[body.get('verdict','unspecified')] += 1
             if kind == 'challenge':
                 roles[actor]['challenges_raised'] += 1
             elif kind == 'suggested':
@@ -180,9 +192,6 @@ def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
                     if u.get('source'):
                         role_usage_acc[actor]['sources'].add(u['source'])
 
-        # Track references (for rework and effective falsification attribution)
-        for ref in body.get('refs', []):
-            referenced_seqs.add(ref)
 
         tname = body.get('task')
         if tname:
@@ -210,6 +219,7 @@ def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
             elif kind == 'verify':
                 trec['verify_at'] = ev['at']
                 trec['verify_actor'] = actor
+                trec['verdict'] = body.get('verdict','unspecified')
 
         # Artifacts & verified structured reports (test_report / acceptance_report)
         for obj in body.get('artifacts', []):
@@ -243,13 +253,16 @@ def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
                 schema = data.get('schema')
                 if schema not in ('v3.test_report.v1', 'v3.acceptance_report.v1'):
                     continue
-                rkey = (schema, f['sha256'])
+                rkey = (schema, f['sha256'],body.get('edition') if schema=='v3.acceptance_report.v1' else None)
                 if rkey in seen_reports:
                     continue
                 seen_reports.add(rkey)
                 if schema == 'v3.test_report.v1' and actor in roles:
-                    v = (data.get('verdict') or '').lower()
-                    total_cases = int(data.get('total_tests', 0) or 0)
+                    v = str(data.get('verdict','')).lower()
+                    total_cases=data.get('total_tests',0)
+                    if type(total_cases)!=int or total_cases<0:
+                        unverified_excluded+=1
+                        continue
                     if v == 'pass' and (data.get('zero_tests') or total_cases <= 0):
                         unverified_excluded += 1
                         continue
@@ -257,23 +270,37 @@ def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
                         roles[actor]['verified_test_reports'][v] += 1
                         roles[actor]['verified_test_reports']['total_cases'] += total_cases
                 elif schema == 'v3.acceptance_report.v1':
-                    extra = data.get('unattributed_changes', {}).get('extra_files', [])
-                    extra_unattributed_files += len(extra)
-                    for c in data.get('candidates', []):
-                        c_actor = c.get('actor')
-                        if c_actor in roles:
-                            c_counts = c.get('counts', {})
-                            for k in roles[c_actor]['adoption']:
-                                roles[c_actor]['adoption'][k] += int(c_counts.get(k, 0))
+                    # A report is a versioned measurement, never add snapshots together.
+                    try:
+                        measurements={}
+                        for cand in data['candidates']:
+                            who=cand['actor']
+                            if who not in roles:continue
+                            counts=cand['counts']
+                            values={k:counts.get(k,0) for k in roles[who]['adoption']}
+                            if any(type(v)!=int or v<0 for v in values.values()):raise ValueError
+                            if who in measurements:raise ValueError
+                            measurements[who]=values
+                        extra=data.get('unattributed_changes',{}).get('extra_files',[])
+                        editions[body.get('edition','unspecified')]=dict(
+                            seq=seq, digest=f['sha256'],tree=data.get('final_tree_sha256'),
+                            counts=measurements,extra=len(extra),status=data.get('overall_status'))
+                    except (KeyError,TypeError,ValueError,AttributeError):
+                        unverified_excluded+=1
 
-    # Effective falsification attribution: challenge/evidence cited by later task refs or followed by confirmed decision
-    has_confirmed = kind_counts.get('confirmed', 0) > 0
-    for seq, ev in event_by_seq.items():
-        if ev['actor'] not in roles:
-            continue
-        if ev['kind'] in ('challenge', 'evidence'):
-            if seq in referenced_seqs or (ev['kind'] == 'challenge' and has_confirmed):
-                roles[ev['actor']]['falsifications_effective'] += 1
+    selected=next((k for k in ('release','integrated','candidate','unspecified') if k in editions),None)
+    if selected:
+        extra_unattributed_files=editions[selected]['extra']
+        for who,counts in editions[selected]['counts'].items():
+            roles[who]['adoption']=counts
+    issues=decisions.issues(events)
+    for issue in issues.values():
+        author=roles[issue['author']]
+        author['issues_reported']+=1
+        if issue['state'] in ('confirmed','fixed'):
+            author['falsifications_effective']+=1
+        if issue['state']=='fixed':
+            roles[issue['fixer']]['issues_resolved']+=1
 
     # Stage log index (ignore @blind while blind_active to prevent any timing inference)
     stage_by_task = {}
@@ -331,8 +358,6 @@ def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
                 roles[rec]['tasks_verified'] += 1
 
         tev = task_events.get(tname, {})
-        if state == 'verified' and tname in rework_tasks and rec in roles:
-            roles[rec]['issues_resolved'] += 1
 
         t_stages = stage_by_task.get(tname, [])
         first_read = next((s['at'] for s in t_stages if s['phase'] in ('read', 'claimed')), None)
@@ -357,6 +382,7 @@ def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
             'recipient': rec,
             'file_task': is_file,
             'state': state,
+            'verdict': tev.get('verdict'),
             'epoch': j['epoch'],
             'rework': tname in rework_tasks,
             'wait_s': wait_s,
@@ -409,7 +435,7 @@ def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
         blind_info = {'status': 'open', 'revealed': True, 'reveal_seconds': None}
 
     return {
-        'schema': 'v3.metrics.v1',
+        'schema': 'v3.metrics.v2',
         'project': board.project,
         'board': bid,
         'mode': info['mode'],
@@ -419,6 +445,8 @@ def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
         'events_by_kind': kind_counts,
         'tasks': task_funnel,
         'task_details': task_rows,
+        'issues':issues,'reviews':outcomes,'holdouts':holdouts,
+        'editions':editions,'adoption_basis':selected,
         'handoff': {
             'status': 'unreadable' if handoff_unreadable else ('unavailable' if handoff_rows is None else 'ok'),
             'transport_counts': transport_counts,
@@ -462,7 +490,7 @@ def project_metrics(board):
                 dst['events_by_kind'][k] = dst['events_by_kind'].get(k, 0) + v
             for field in ('artifacts_frozen_versions', 'artifacts_frozen_files', 'artifacts_unverified_files',
                           'tasks_assigned', 'tasks_delivered', 'tasks_verified', 'challenges_raised',
-                          'falsifications_effective', 'issues_resolved',
+                          'falsifications_effective', 'issues_resolved', 'reviews_written', 'tests_sealed', 'issues_reported',
                           'decisions_suggested', 'decisions_confirmed', 'decisions_with_dissent'):
                 dst[field] += item[field]
             for k in dst['verified_test_reports']:
@@ -505,7 +533,7 @@ def project_metrics(board):
             }
 
     return {
-        'schema': 'v3.project_metrics.v1',
+        'schema': 'v3.project_metrics.v2',
         'project': board.project,
         'boards_count': len(per_board),
         'participants': agg_roles,
@@ -530,6 +558,23 @@ def _fmt_usage(u):
     return f'{tok} tok{cost}{tag}'
 
 
+def breakdown(stats):
+    r=stats['reviews']
+    lines=[f"复核通过 {r['accepted']} · 需返工 {r['changes_requested']} · 拒绝 {r['rejected']} · 证据不足 {r['inconclusive']} · 旧版未定 {r['unspecified']}"]
+    for name,item in stats['participants'].items():
+        if item['reviews_written'] or item['tests_sealed']:
+            lines.append(f"{name} 完成复核 {item['reviews_written']} 次，封存测试 {item['tests_sealed']} 份")
+    if stats['events_by_kind'].get('memory_reuse'):
+        lines.append(f"本板登记经验复用 {stats['events_by_kind']['memory_reuse']} 次")
+    for k,v in stats['holdouts'].items():
+        lines.append(f"隐藏验收 {k} · {v['reviewer']} · {v['status']} · {v.get('tests','—')} 项")
+    for k,v in stats['issues'].items():
+        lines.append(f"{k} · {v['state']} · v{v['version']} · {v['author']} 提出 · {v['title'][:120]} · 事件 {v['history']}")
+    for k,v in stats['editions'].items():
+        lines.append(f"采用快照 {k} · #{v['seq']} · {str(v['tree'] or '未知版本')[:12]}"+(' · 当前统计依据' if k==stats['adoption_basis'] else ''))
+    return lines
+
+
 def render_md(stats):
     """Render collaboration stats as concise Markdown (safe during blind rounds)."""
     if stats.get('blind'):
@@ -537,10 +582,10 @@ def render_md(stats):
     t = stats['tasks']
     lines = [
         '## 协作统计（不按产量打分，保留反例与证伪贡献）',
-        f"- 公开事件: {stats['events_total']} | 任务: {t['total']}（文件任务 {t['file_tasks']} / 已交付 {t['delivered']} / 已复核 {t['verified']} / 返工 {t['rework_tasks']} / 重领 {t['lease_reclaims']}）",
+        f"- 公开事件: {stats['events_total']} | 任务: {t['total']}（文件任务 {t['file_tasks']} / 待复核 {t['delivered']} / 已复核 {t['verified']} / 返工 {t['rework_tasks']} / 重领 {t['lease_reclaims']}）",
         f"- 接棒统计: {assets.canonical(stats['handoff']['transport_counts'])}（恢复 {stats['handoff']['recoveries']} 次）",
         '',
-        '| 参与者 | 事件 | 冻结产物 | 交付/复核 | 反例/有效证伪 | 闭环解决 | 等待/工作耗时(中位) | 核实测试(过/败/缺) | 原样/改写采用 | 可得用量 |',
+        '| 参与者 | 事件 | 冻结产物 | 交付/复核 | 问题/证实 | 闭环解决 | 等待/工作耗时(中位) | 核实测试(过/败/缺) | 原样/改写采用 | 可得用量 |',
         '|---|---:|---:|---:|---:|---:|---|---|---|---|',
     ]
     for role in ('astra', 'neon', 'user'):
@@ -549,11 +594,12 @@ def render_md(stats):
         ad = p['adoption']
         lines.append(
             f"| {role} | {p['events_total']} | {p['artifacts_frozen_files']} | "
-            f"{p['tasks_delivered']}/{p['tasks_verified']} | {p['challenges_raised']}/{p['falsifications_effective']} | "
+            f"{p['tasks_delivered']}/{p['tasks_verified']} | {p['issues_reported']}/{p['falsifications_effective']} | "
             f"{p['issues_resolved']} | {_fmt_sec(p['wait']['median_s'])}/{_fmt_sec(p['work']['median_s'])} | "
             f"{tr['pass']}/{tr['fail']}/{tr['incomplete']} | {ad['adopted_exact']}/{ad['adopted_adapted']} | "
             f"{_fmt_usage(p['usage'])} |"
         )
+    lines.extend(['']+['- '+line for line in breakdown(stats)])
     dq = stats['data_quality']
     if dq['unverified_reports_excluded'] or dq['clock_anomalies']:
         lines.append(f"\n> 数据校验提示：已排除未验报告 {dq['unverified_reports_excluded']} 份，时钟异常 {dq['clock_anomalies']} 条。")
@@ -576,7 +622,7 @@ def render_html(stats):
             f'<td>{p["events_total"]}</td>'
             f'<td>{p["artifacts_frozen_files"]}</td>'
             f'<td>{p["tasks_delivered"]}/{p["tasks_verified"]}</td>'
-            f'<td>{p["challenges_raised"]}/{p["falsifications_effective"]}</td>'
+            f'<td>{p["issues_reported"]}/{p["falsifications_effective"]}</td>'
             f'<td>{p["issues_resolved"]}</td>'
             f'<td>{escape(_fmt_sec(p["wait"]["median_s"]))} / {escape(_fmt_sec(p["work"]["median_s"]))}</td>'
             f'<td>{tr["pass"]}/{tr["fail"]}/{tr["incomplete"]}</td>'
@@ -592,8 +638,8 @@ def render_html(stats):
         '<section class="stats">'
         f'<b>协作统计</b> <small>{escape(summary)}</small>'
         '<table><thead><tr>'
-        '<th>角色</th><th>事件</th><th>产物</th><th>交付/复核</th><th>反例/证伪</th>'
+        '<th>角色</th><th>事件</th><th>产物</th><th>交付/复核</th><th>问题/证实</th>'
         '<th>解决</th><th>等待/工作</th><th>核实测试</th><th>原样/改写</th><th>用量</th>'
         '</tr></thead><tbody>' + ''.join(rows_html) + '</tbody></table>'
-        '</section>'
+        + ''.join('<p>'+escape(line)+'</p>' for line in breakdown(stats)) + '</section>'
     )

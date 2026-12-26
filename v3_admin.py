@@ -12,7 +12,7 @@ HOME=Path.home()/'.local/share/astra-neon-board'
 HERE=Path(__file__).resolve().parent
 
 def install():
-    files=['v3_inbox.py','v3/tracking.py','v3_entry.py','v3_handoff.py','v3_receiver.py','v3/__init__.py','v3/core.py','v3/assets.py','v3/server.py','v3/projects.py','v3/sandbox.py','v3/patch_verify.py','v3/metrics.py']
+    files=['v3/decisions.py','v3/memory.py','v3/holdout.py','v3_inbox.py','v3/tracking.py','v3_entry.py','v3_handoff.py','v3_receiver.py','v3/__init__.py','v3/core.py','v3/assets.py','v3/server.py','v3/projects.py','v3/sandbox.py','v3/patch_verify.py','v3/metrics.py']
     version=assets.digest(assets.canonical([(n,assets.filehash(HERE/n)) for n in files]).encode())[:16]
     release=HOME/'releases'/version
     release.mkdir(parents=True,exist_ok=True)
@@ -27,10 +27,16 @@ def install():
 if __name__=='__main__':
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['install','list','confirm','export','inspect','storage','restore','config','review-config','mark-approval','init-env','test','accept','stats'])
+    p.add_argument('action',choices=['install','list','confirm','export','inspect','storage','restore','config','review-config','mark-approval','init-env','test','accept','stats','seal','run-holdout','issue','memory','recall'])
     p.add_argument('--root',type=Path,default=HERE/'V3验收')
     p.add_argument('--board')
     p.add_argument('--task')
+    p.add_argument('--suite',type=Path)
+    p.add_argument('--reviewer',choices=['neon','astra'])
+    p.add_argument('--request')
+    p.add_argument('--map',action='append',default=[],help='frozen/path=repo/path or frozen/path=@patch')
+    p.add_argument('--query',default='')
+    p.add_argument('--history',action='store_true',help='检索也包括待批、停用和锚点漂移的记录')
     p.add_argument('--since',type=int,default=0)
     p.add_argument('--version')
     p.add_argument('--out',type=Path)
@@ -111,6 +117,29 @@ if __name__=='__main__':
         if not a.out or not a.version or not a.board:p.error('请指定 --version --board --out')
         result=storage.restore(board,a.board,a.version,a.out)
     elif not a.board:p.error('请指定 --board')
+    elif a.action in ('seal','run-holdout','issue','memory','recall'):
+        from v3 import decisions,holdout,memory
+        if a.action!='recall' and not a.request:p.error('需要 --request')
+        if a.reviewer:board=local(HOME,a.root,a.reviewer)
+        if a.action in ('seal','run-holdout'):
+            if not a.task or not a.reviewer:p.error('明确指定 --task 和 --reviewer')
+            if a.action=='seal':
+                if not a.suite:p.error('请指定 --suite')
+                result=holdout.seal(board,a.board,a.request,a.task,a.suite)
+            else:
+                if not a.map or any('=' not in x for x in a.map):p.error('需要 --map 交付路径=目标路径')
+                targets=dict(x.split('=',1) for x in a.map)
+                if len(targets)!=len(a.map):p.error('重复交付路径')
+                result=holdout.run(board,a.board,a.request,a.task,a.source,targets)
+            if result.get('verdict')=='fail':
+                print(json.dumps(result,ensure_ascii=False,indent=2))
+                sys.exit(1)
+        elif a.action=='issue':
+            entry=json.load(sys.stdin)
+            result=decisions.issue(board,a.board,a.request,entry.pop('text'),entry)
+        elif a.action=='memory':
+            result=memory.write(board,a.board,a.request,json.load(sys.stdin))
+        else:result=memory.recall(board,a.board,a.query,status='all' if a.history else None,include_stale=a.history)
     elif a.action=='mark-approval':
         if not a.task:p.error('需要 --task 或 --task @blind')
         board.mark_approval(a.board,a.task)
