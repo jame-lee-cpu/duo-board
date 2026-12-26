@@ -31,12 +31,18 @@ def advance(db, bid, actor, since, through):
 def piece(text, offset, length, sha):
     if type(length) is not int or not 1 <= length <= 4096:
         raise ValueError('length 须为 1–4096 个 Unicode 字符')
-    if type(offset) is not int or not 0 <= offset < len(text):
+    if type(offset) is not int or not 0 <= offset <= len(text):
         raise ValueError('offset 越界')
     end = min(len(text), offset + length)
     # Bound the escaped UTF-8 representation, including control characters.
-    while len(assets.canonical(text[offset:end]).encode()) > BUDGET - 900:
-        end = offset + (end-offset)//2
+    low,high=offset,end
+    while low<high:
+        mid=(low+high+1)//2
+        if len(assets.canonical(text[offset:mid]).encode())<=BUDGET-900:
+            low=mid
+        else:
+            high=mid-1
+    end=low
     return dict(offset=offset, next_offset=end, total_chars=len(text), sha256=sha,
                 text=text[offset:end], complete=end==len(text))
 
@@ -65,13 +71,15 @@ def resume(board,bid,page_id,offset,sha256,length):
             reply['through']=row['through']
         else:
             reply['continue_with']='board_read(project_id,board_id,page_id,sha256,offset=next_offset)'
-    if reply['complete'] and row['focus'] and row['next_offset']<reply['total_chars']:
+    if reply['complete'] and row['focus']:
         try:board.signal(bid,row['focus'],'read',delivery=row['delivery'])
         except ValueError:reply['warning']='任务状态已变化，请重新核查'
     return dict(reply,board_id=bid,page_id=page_id,codec=row['codec'])
 
 
 def send(board,bid,value,since=0,through=0,length=1600,codec='json',focus=None,delivery=None):
+    if type(length) is not int or not 1<=length<=4096:
+        raise ValueError('length 须为 1–4096 个 Unicode 字符')
     raw=(value if codec=='text' else assets.canonical(value)).encode()
     if codec=='json' and len(json.dumps(value,ensure_ascii=False,indent=2).encode())<=BUDGET:
         if focus:board.signal(bid,focus,'read',delivery=delivery)
@@ -99,6 +107,7 @@ def send(board,bid,value,since=0,through=0,length=1600,codec='json',focus=None,d
 
 def event(board,bid,seq,length):
     """Direct text access deliberately does not acknowledge skipped events."""
+    if type(seq) is not int or seq<0:raise ValueError('事件编号无效')
     with closing(board.connect()) as db:
         info=board.get(db,bid)
         if seq==0:
@@ -107,7 +116,7 @@ def event(board,bid,seq,length):
             row=db.execute('SELECT body FROM events WHERE board=? AND seq=?',(bid,seq)).fetchone()
             if not row:
                 raise ValueError('未找到本板已公开的事件')
-            text=json.loads(row[0]).get('text') or row[0]
+            text=json.loads(row[0]).get('text',row[0])
     return send(board,bid,text,length=length,codec='text')
 
 
@@ -117,6 +126,7 @@ def cursor(reply):
 
 def combine(parts):
     """Verify all offsets and the UTF-8 digest before returning a complete document."""
+    if not parts:raise ValueError('缺少读页')
     first=parts[0]
     pos=0
     texts=[]
@@ -125,10 +135,22 @@ def combine(parts):
                 ('board_id','page_id','sha256','codec','total_chars'))):
             raise ValueError('读页错序或混用版本')
         pos+=len(p['text'])
-        if pos!=p['next_offset'] or not p['text']:
+        if pos!=p['next_offset'] or (not p['text'] and not p['complete']):
             raise ValueError('读页长度不符')
         texts.append(p['text'])
     text=''.join(texts)
     if not parts[-1]['complete'] or pos!=first['total_chars'] or assets.digest(text.encode())!=first['sha256']:
         raise ValueError('读页不完整或内容有误')
     return json.loads(text) if first['codec']=='json' else text
+
+
+def link_context(result,context):
+    # Keep full canonical context. Refer to long duplicate event text by stable seq.
+    texts={row['seq']:row['body'].get('text') for row in context['history']}
+    texts[context['task_seq']]=context['task']['text']
+    for event in result['events']:
+        text=texts.get(event['seq'])
+        if text and len(text.encode())>=1024 and event['body'].get('text')==text:
+            del event['body']['text']
+            event['body']['text_ref']=dict(context_seq=event['seq'],sha256=assets.digest(text.encode()))
+    result['context']=context

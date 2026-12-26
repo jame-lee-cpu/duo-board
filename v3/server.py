@@ -74,7 +74,7 @@ def server(board=None,*,home=None,role=None,review_project=None):
             return dict(project=project_id,role=current.actor,board=board_id,handoff=tracking.records(current,board_id))
         context=current.context(board_id,focus,True) if focus and focus!='@blind' else None
         result=current.read(board_id,since,ack,verify,limit,track=False)
-        if context:result['context']=context
+        if context:paging.link_context(result,context)
         out=paging.send(current,board_id,result,since,result['through'],length,focus=focus,delivery=delivery)
         if focus and 'page_id' not in out:out['handoff']=tracking.records(current,board_id)
         return out

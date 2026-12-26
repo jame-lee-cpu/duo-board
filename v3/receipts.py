@@ -1,5 +1,6 @@
 """Privacy-minimal receipts for local, explicitly dispatched executions."""
 import json
+import re
 
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS attempts(
@@ -23,14 +24,15 @@ def usage(data,source):
 def category(error):
     # Never persist prompts, raw exceptions, stderr, account or conversation IDs.
     message=str(error).lower()
+    if re.search(r'\beof\b',message):return 'network'
     for code,words in [
         ('location_unsupported',('location is not supported','unsupported location')),
-        ('permission',('permission','auto-denied','denied action')),
         ('model',('model selection','unknown model')),
         ('auth',('not signed in','unauthenticated','login required')),
-        ('network',('eof','timed out','timeout','connection','network')),
+        ('network',('timed out','timeout','connection','network')),
         ('session',('conversation not found','no rollout','session not found')),
         ('quota',('quota','resource_exhausted','rate limit')),
+        ('permission',('permission','auto-denied','denied action')),
     ]:
         if any(x in message for x in words):return code
     return 'client_error'
@@ -43,7 +45,7 @@ def parse_agy(stdout,stderr,exitcode):
         try:event=json.loads(line)
         except (ValueError,TypeError):continue
         if not isinstance(event,dict):continue
-        if event.get('event')=='step_update':active=True
+        if event.get('event') not in ('init','result'):active=True
         if event.get('event')=='result':result=event.get('result')
     if not isinstance(result,dict):
         return 'unconfirmed',category(stderr) if stderr else 'no_receipt',None

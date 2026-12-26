@@ -247,3 +247,47 @@ class Relay(TestCase):
         self.assertEqual(stats['agy_resume']['totals']['total_tokens'],24)
         self.assertEqual(stats['agy']['totals']['total_tokens'],17)
         proc.assert_called_once()
+
+    def test_repeated_context_and_empty_pages(self):
+        obj=self.n.read('b',track=False)
+        paging.link_context(obj,self.n.context('b','t'))
+        self.assertEqual(obj['events'][-1]['body']['text_ref']['context_seq'],obj['context']['task_seq'])
+        self.assertEqual(obj['context']['task']['text'],self.long)
+        self.assertNotIn('text',obj['events'][-1]['body'])
+        with self.assertRaises(ValueError):paging.combine([])
+        with self.assertRaises(ValueError):paging.event(self.n,'b',False,512)
+        with self.assertRaises(ValueError):paging.send(self.n,'b',obj,length=0,focus='t')
+        self.assertEqual(tracking.records(self.n,'b')[0]['phase'],'offered')
+        empty=paging.send(self.n,'b','',codec='text')
+        self.assertEqual(paging.combine([empty]),'')
+        again=paging.resume(self.n,'b',empty['page_id'],None,empty['sha256'],100)
+        self.assertTrue(again['complete'])
+
+    def test_cli_file_task_host_preflight_and_ttl(self):
+        dest=self.a.root/'work'
+        dest.mkdir()
+        self.a.post('b','file-job','task','write',task='f',to='neon',outputs=['work/result.md'])
+        uid=h.enqueue(self.home,self.a,'b','f','neon',via='agy')
+        def runner(args,**kw):
+            self.assertEqual(kw['cwd'],dest)
+            self.assertIn('ttl=1800',args[-1])
+            self.assertIn('astra_neon_board/board_claim',str(args))
+            lease=self.n.claim('b','take-f','f')
+            (dest/'result.md').write_text('done')
+            self.n.post('b','done-f','deliver','done',task='f',epoch=lease['epoch'],artifacts=['work/result.md'])
+            res=dict(status='SUCCESS',denied_actions=[dict(action='command')],usage=dict(total_tokens=111))
+            return SimpleNamespace(returncode=0,stdout=json.dumps(dict(event='result',result=res)),stderr='')
+        self.assertEqual(h.deliver(self.home,uid,'neon',runner),'submitted')
+        r=h.show(self.home,self.a)['deliveries'][0]
+        self.assertEqual((r['reason'],r['task_state']),('delivered_after_denial','delivered'))
+
+    def test_workspace_removed_before_start(self):
+        dest=self.a.root/'scratch'
+        dest.mkdir()
+        self.a.post('b','file-job','task','write',task='f',to='neon',outputs=['scratch/result.md'])
+        uid=h.enqueue(self.home,self.a,'b','f','neon',via='agy')
+        dest.rmdir()
+        fn=Mock()
+        self.assertEqual(h.deliver(self.home,uid,'neon',fn),'cancelled')
+        fn.assert_not_called()
+        self.assertNotEqual(receipts.category('thereof'),'network')

@@ -117,7 +117,7 @@ def enqueue(home,board,bid,task,role,recover=False,via=None,replace_uid=None):
         db.execute('INSERT INTO attempts(id,route) VALUES(?,?)',(uid,receipts.route(dict(session=session[0],recipient=role))))
         return uid
 
-def pointer(d,home=HOME,*,file_task=None):
+def service_for(d,home,file_task):
     is_file=bool(d.get('file_task')) if file_task is None else bool(file_task)
     service='astra_neon_board'
     if not is_file:
@@ -127,7 +127,12 @@ def pointer(d,home=HOME,*,file_task=None):
                 if json.loads(marker.read_text()).get('project')==d['project']:
                     service='astra_neon_inbox'
             except (OSError,ValueError,AttributeError):pass
-    return _pointer(d,service,file_task=is_file)+(
+    return service
+
+
+def pointer(d,home=HOME,*,file_task=None):
+    service=service_for(d,home,file_task)
+    return _pointer(d,service,file_task=bool(d.get('file_task')) if file_task is None else file_task)+(
         '长回复若含 page_id，继续 board_read，仅传 project_id、board_id、page_id、sha256 和 offset=next_offset，'
         '拼接 text 到 complete=true 再解析。单条正文可用 event_seq，翻页是 since 而非 since_seq。')
 
@@ -153,9 +158,9 @@ def _pointer(d,service,*,file_task=False):
 
 def agy_turn(home,board,d,is_file,execute):
     executable=shutil.which('agy') or str(Path.home()/'.local/bin/agy')
-    msg=('第一步直接用 call_mcp_tool 调 board_read，不运行命令或检查目录。仅使用白板和获授权的内置文件工具，不执行终端命令。'
+    msg=('第一步直接用 call_mcp_tool 调 board_read，不运行命令或检查目录，不访问上级目录。认领请使用 ttl=1800。仅使用白板和获授权的内置文件工具，不执行终端命令。'
          +pointer(d,home,file_task=is_file))
-    service='astra_neon_inbox' if '仅用 astra_neon_inbox' in msg else 'astra_neon_board'
+    service=service_for(d,home,is_file)
     rules=['mcp('+service+'/'+name+')' for name in ('board_read','board_post','board_claim')]
     with tempfile.TemporaryDirectory(prefix='duo-receive-') as temp:
         cwd=Path(temp)
@@ -197,6 +202,7 @@ def deliver(home,uid,role,execute=subprocess.run,*,via=None):
             if current['state']!='offered' or current['recipient']!=role:state='cancelled'
             elif d['task']!='@blind':
                 is_file_task=preflight_file_task(board,d['board'],d['task'],current)
+                if channel=='agy' and is_file_task:file_workspace(board,current['spec'])
         except (ValueError,OSError,KeyError):
             state='cancelled'
         db.execute('UPDATE deliveries SET state=?,changed=? WHERE id=?',(state,time.time(),uid))
@@ -214,7 +220,9 @@ def deliver(home,uid,role,execute=subprocess.run,*,via=None):
         if channel=='agy':
             state,why,bill=agy_turn(home,board,d,is_file_task,execute)
             progress=job(board,d['board'],d['task'])['state']
-            if state=='submitted' and progress not in ('delivered','verified','revealed'):
+            if progress in ('delivered','verified','revealed') and why.startswith('permission'):
+                state,why='submitted','delivered_after_denial'
+            elif state=='submitted' and progress not in ('delivered','verified','revealed'):
                 state,why='unconfirmed','no_delivery'
         elif role=='astra' and d['session']=='native:'+board.project:
             from v3_receiver import receive
@@ -231,7 +239,7 @@ def deliver(home,uid,role,execute=subprocess.run,*,via=None):
             if state=='unconfirmed':why=receipts.category(p.stderr)
             if role=='astra' and p.returncode==0 and 'message was queued, but could not resume' in p.stderr:
                 state,why='queued_only','resume_failed'
-    except (OSError,subprocess.TimeoutExpired,ValueError,KeyError,sqlite3.Error,StopIteration,TypeError) as exc:
+    except (OSError,subprocess.TimeoutExpired,ValueError,KeyError,sqlite3.Error,StopIteration,TypeError,ImportError,RuntimeError) as exc:
         state='unconfirmed'
         why='timeout' if isinstance(exc,(TimeoutError,subprocess.TimeoutExpired)) else receipts.category(exc)
         if isinstance(exc,FileNotFoundError) and exc.filename and Path(exc.filename).name in ('agy','codex','agentapi'):
