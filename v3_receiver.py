@@ -82,7 +82,7 @@ def receive(board,d,root):
     allowed_outputs={assets.path_key(p):p for p in spec.get('outputs',[])}
     large=len(question.encode())>paging.BUDGET
     digest=assets.digest(question.encode())
-    state={'staged':{},'through':0}
+    state={'staged':{},'through':0,'persist':getattr(board,'save_session',False)}
     def part(pos):
         value=paging.piece(question,pos,1600,digest)
         if value['complete'] and state['through']<len(question):
@@ -150,6 +150,7 @@ def receive(board,d,root):
         return run(root,tools,prompt,respond,state)
     finally:
         board.native_usage=state.get('usage')
+        board.created_session=state.get('thread_id')
         if state.get('accepted') and not state.get('sent'):
             try:
                 _cleanup_staged(state['staged'])
@@ -193,9 +194,10 @@ def run(root,tools,prompt,respond,state):
             elif 'error' in m:break
             elif m.get('id')==1:
                 send(method='initialized',params={})
-                send(id=2,method='thread/start',params=dict(cwd=str(root),ephemeral=True,sandbox='read-only',approvalPolicy='never',dynamicTools=tools))
+                send(id=2,method='thread/start',params=dict(cwd=str(root),ephemeral=not state.get('persist'),sandbox='read-only',approvalPolicy='never',dynamicTools=tools))
             elif m.get('id')==2:
                 tid=m['result']['thread']['id']
+                if state.get('persist'):state['thread_id']=tid
                 send(id=3,method='turn/start',params=dict(threadId=tid,input=[dict(type='text',text=prompt,text_elements=[])]))
             elif m.get('method')=='turn/completed':break
     finally:

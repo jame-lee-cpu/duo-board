@@ -55,8 +55,7 @@ async def main():
             import time, uuid
             from contextlib import closing
             h.endpoint(home,a.project_id,'neon',str(uuid.uuid4()))
-            with closing(h.database(home)) as db,db:
-                db.execute("INSERT INTO service VALUES('sidecar',?)",(time.time(),))
+            h.heartbeat(home)
             await call(a,'board_create',board_id='test-wake',request_id='test-wake',topic='synthetic',blind=True)
             post=dict(board_id='test-wake',request_id='test-notify',kind='proposal',text='hidden',wake=True)
             assert (await call(a,'board_post',**post))['handoff']['status']=='scheduled'

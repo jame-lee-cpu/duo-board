@@ -43,8 +43,11 @@ def register(home,project,*,demo=False,repair=None):
                   '只允许原路径、同编号、已停用的项目修复')
             if (Path(home)/'handoff.sqlite').exists():
                 with closing(sqlite3.connect(Path(home)/'handoff.sqlite')) as transport,transport:
-                    check(not transport.execute("SELECT 1 FROM deliveries WHERE project=? AND state IN ('pending','sending')",(repair,)).fetchone(),'有未结束派发，不能修复')
+                    check(not transport.execute("SELECT 1 FROM deliveries WHERE project=? AND state IN ('pending','cli_pending','sending')",(repair,)).fetchone(),'有未结束派发，不能修复')
                     transport.execute('DELETE FROM endpoints WHERE project=?',(repair,))
+                    for table in ('cli_optin','auto_sessions'):
+                        if transport.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():
+                            transport.execute(f'DELETE FROM {table} WHERE project=?',(repair,))
         else:check(not old or old==row,'已注册目录被替换，请先核对旧目录')
         if not marker.exists():
             atomic(marker,json.dumps(dict(project_id=board.project,service='astra_neon_board',version=3),indent=2))

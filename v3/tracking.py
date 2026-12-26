@@ -93,10 +93,14 @@ def records(board,bid):
                    reason=d.get('reason') if d else None,
                    continuation=d.get('continuation') if d and not info['blind'] else None,
                    usage=d.get('usage') if d and not info['blind'] else None)
+        row['session_reason']=d.get('session_reason') if d else None
+        row['receipt']='complete' if phase in ('revealed','delivered','verified') else (
+            'received' if phase in ('reading','read','research','claimed','working','ready','blocked','aborted','expired') else
+            'approval' if phase=='approval' else 'awaiting')
         row['hint']=''
         if phase in ('revealed','delivered','verified'):pass
         elif waiting and now>=at+45:row['hint']='未收到读取回执，请检查接收窗口和审批'
-        elif state in ('unknown','unconfirmed','queued_only') and phase in ('','offered'):row['hint']='先核对原会话，勿重复派发'
+        elif state in ('unknown','unconfirmed','queued_only') and row['receipt']=='awaiting':row['hint']='先核对原会话，勿重复派发'
         elif state in ('unsent','failed','expired','cancelled') and phase in ('','offered'):row['hint']='未送达，可明确恢复'
         elif phase in ('reading','read','research','ready','working','claimed') and at and now-at>=180:row['hint']='进度已超过三分钟未更新，请检查接收窗口是否正等待提交审批'
         result.append(row)

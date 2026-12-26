@@ -36,10 +36,10 @@ def server(board=None,*,home=None,role=None,review_project=None):
         """List bound project's inbox, unread counts and boards."""
         current=bound(project_id)
         result=current.listing()
-        if home and (Path(home)/'handoff.sqlite').is_file():
+        if home:
             from v3_handoff import health
             live=health(home,current)
-            result['handoff']={k:live[k] for k in ['endpoints','sidecar_live','astra_native','agy_enabled']}
+            result['handoff']={k:live[k] for k in ['endpoints','sidecar_live','astra_native','agy_enabled','auto_create','listener']}
         return result
     @app.tool(structured_output=False)
     def board_read(project_id:str,board_id:str,since:int=0,ack:Optional[int]=None,verify:bool=False,limit:int=32,focus:Optional[str]=None,delivery:Optional[str]=None,stage:Optional[str]=None,note:str='',status_only:bool=False,recall:Optional[str]=None,event_seq:Optional[int]=None,page_id:Optional[str]=None,offset:Optional[int]=None,sha256:Optional[str]=None,length:int=1600)->dict:
@@ -85,7 +85,7 @@ def server(board=None,*,home=None,role=None,review_project=None):
         return bound(project_id).claim(board_id,request_id,task,action,paths,ttl,epoch,outputs)
     @app.tool(structured_output=False)
     def board_post(project_id:str,board_id:str,request_id:str,kind:str,text:str,artifacts:Optional[list[str]]=None,pin:bool=False,to:Optional[str]=None,task:Optional[str]=None,epoch:Optional[int]=None,wake:bool=False,first:bool=False,refs:Optional[list[int]]=None,recover:bool=False,paths:Optional[list[str]]=None,outputs:Optional[list[str]]=None,usage:Optional[dict]=None,detail:Optional[dict]=None,verdict:Optional[str]=None,edition:Optional[str]=None,via:Optional[str]=None)->dict:
-        """proposal/message/challenge/idea/evidence or task (task ID, to astra/neon; optional paths/outputs for file tasks), progress/deliver/verify (task, epoch). Artifacts: approved relative paths. Only with explicit user authorization, wake=true on first blind proposal or task dispatches one peer model turn. via=agy only after local opt-in, otherwise desktop. Never on replies. Set first=true for blind proposals. Task refs selects published event IDs in place of last 12. recover=true only for explicitly authorized, certainly unsent duplicate. Request IDs unique per project and role. Main: verify verdict=accepted/changes_requested/rejected/inconclusive, edition=candidate/integrated/release. issue detail={id,version,state,refs}; memory detail={action,id,version,scope,refs}."""
+        """proposal/message/challenge/idea/evidence or task (task ID, to astra/neon; optional paths/outputs for file tasks), progress/deliver/verify (task, epoch). Artifacts: approved relative paths. Only with explicit user authorization, wake=true on first blind proposal or task dispatches one peer model turn. via=agy only after local opt-in, otherwise use the bound session or automatically start in this registered project if none exists. Never on replies. Set first=true for blind proposals. Task refs selects published event IDs in place of last 12. recover=true only for explicitly authorized, certainly unsent duplicate. Request IDs unique per project and role. Main: verify verdict=accepted/changes_requested/rejected/inconclusive, edition=candidate/integrated/release. issue detail={id,version,state,refs}; memory detail={action,id,version,scope,refs}."""
         current=bound(project_id)
         if via is not None and (via not in ('agy','desktop') or not wake or role!='astra'):
             raise ValueError('via 只支持从 Astra 主动唤醒 Neon')

@@ -520,7 +520,7 @@ class PatchVerifyTests(TestCase):
         src_root = Path(__file__).resolve().parent
         mini_manifest = [
             'v3/__init__.py', 'v3/assets.py', 'v3/core.py', 'v3/storage.py', 'v3/tracking.py',
-            'v3/receipts.py','v3/paging.py','v3/decisions.py', 'v3/memory.py', 'v3/metrics.py', 'v3/sandbox.py', 'v3/patch_verify.py', 'test_board_v3.py',
+            'v3/sessions.py','v3/listener.py','v3/receipts.py','v3/paging.py','v3/decisions.py', 'v3/memory.py', 'v3/metrics.py', 'v3/sandbox.py', 'v3/patch_verify.py', 'test_board_v3.py',
         ]
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -578,7 +578,9 @@ class CollaborationMetricsTests(TestCase):
         for view in (html, md, json.dumps(st, ensure_ascii=False)):
             self.assertNotIn('HIDDEN-PROPOSAL-MARKER', view)
             self.assertNotIn('hidden_doc.txt', view)
-            self.assertNotIn('500', view)
+            # A random project hash can itself contain the substring 500.
+            self.assertNotIn('500', view.replace(self.a.project, 'PROJECT'))
+            self.assertNotIn('client_reported', view)
         self.assertIn('盲投进行中', html)
 
         # Reveal populates stats cleanly

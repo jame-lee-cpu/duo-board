@@ -28,8 +28,7 @@ class Registry(TestCase):
         self.run_mock=Mock(return_value=SimpleNamespace(returncode=0,stderr=''))
     def offer(self):
         h.endpoint(self.home,self.a.project,'neon',self.uid)
-        with closing(h.database(self.home)) as db,db:
-            db.execute("INSERT INTO service VALUES('sidecar',?)",(time.time(),))
+        h.heartbeat(self.home)
         return h.enqueue(self.home,self.a,'job','task1','neon')
     def test_new_formats(self):
         for ext in ['yaml','yml','toml','sh','sql','go','xml']:
@@ -107,8 +106,7 @@ class Registry(TestCase):
         self.a.create('first','blind-init','neutral')
         self.a.post('first','blind-first','proposal','do not leak')
         h.endpoint(self.home,self.a.project,'neon',self.uid)
-        with closing(h.database(self.home)) as db,db:
-            db.execute("INSERT INTO service VALUES('sidecar',?)",(time.time(),))
+        h.heartbeat(self.home)
         return h.enqueue(self.home,self.a,'first','@blind','neon')
     def test_blind_wakeup(self):
         uid=self.blind()

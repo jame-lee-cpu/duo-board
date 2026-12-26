@@ -154,7 +154,7 @@ document = paging.combine(parts)
 
 ## 11. 桌面与 CLI 共用派发记录
 
-正常使用仍选桌面。需改用官方 Neon High CLI 时，先用本机命令为当前项目显式选择加入，再由授权的发起方在主服务 board_post 上指定 wake=true 和 via="agy"。不传 via 时仍走桌面。收件入口不能派发。没有授权时不执行。以下操作互为可选路径，不应对同一任务全部执行。
+正常使用仍选桌面。需改用官方 Neon High CLI 时，先用本机命令为当前项目显式选择加入，再由授权的发起方在主服务 board_post 上指定 wake=true 和 via="agy"。不传 via 时优先使用项目已绑定的接收端。缺少会话时按第 13 节处理。收件入口不能派发。没有授权时不执行。以下操作互为可选路径，不应对同一任务全部执行。
 
 ```sh
 python3 -B v3_handoff.py status --root "$P"
@@ -191,3 +191,22 @@ python3 -B v3_handoff.py reconcile --root "$P" --uid "$OLD_ID" --receipt "$PRIVA
 长任务的 focus 查询只在 context 中保留一份长正文。若事件带 text_ref，context_seq 是 context.task_seq 或 history 的 seq，按对应正文的 SHA256 验证。没有拿到上下文时可以用 event_seq 单独读该条。完整读完后再次续读会返回空的完成标记；丢失最后一片时应重放上次发出的 offset。
 
 CLI 文件接棒默认要求先读板且认领 1800 秒。CLI 拒绝某个操作后，如果同一任务仍有可核对的交付，保留拒绝诊断并以板上交付作为工作进度。不要把接口提交、实际交付、复核通过混作同一件事。
+
+
+## 13. 邀请送达与按项目创建接收会话
+
+已登记的项目先用 board_list 核对 project、role、handoff.endpoints、auto_create 和 listener。查状态、建板、普通发言都不启动模型。用户明确授权协作后，在主服务提交首投或任务并传 wake=true，不必先手动新建聊天。
+
+- 已有 Neon 桌面专用会话时，优先通过当前 Antigravity 启动的 Sidecar 投递。监听仅在心跳、进程及父进程、部署版本一致时报告就绪。监听版本切换或父进程退出时释放锁。不同项目可以并行，单任务仍以 SQLite 状态原子认领。
+- 没有绑定时，默认路由直接从登记表解析项目根，使用官方 agy 的 High 档独立接收。只匹配唯一的本地单目录项目，按目录身份匹配，支持 gitFolder，忽略同名异址、远端和多根配置。匹配时使用 --project，否则在目标目录用 --new-project。成功后记录该接收会话，普通任务可以继续使用，首次盲投使用新上下文。CLI 会话并不保证出现在桌面聊天侧栏。详见 [官方项目说明](https://antigravity.google/docs/cli/projects/) 和 [Sidecar 说明](https://antigravity.google/docs/sidecars/)。
+- Codex 无绑定时通过本地 App Server 在项目根创建独立只读线程。原有显式 native 绑定仍用临时会话。CLI 文件模式仅在适用的工作目录中使用，自动会话不开放整个项目的编辑权限，仅为符合规则的具体候选路径申请写入。新会话依然可能因客户端未登录、权限、网络或项目限制而失败。
+- 只有客户端明确报告指定会话不存在时，才允许在原交接号内转到新会话。超时、权限拒绝、连接中断、泛化 404 和已有接收回执都不能作为会话丢失的证据。查询 status 的 transport/state 是发送端状态，receipt 是白板事实。awaiting 表示仍缺回执，received 表示已读或接手，complete 表示交付或揭示，验收仍需核对 verdict。
+- 需要固定收件人时仍可 bind。显式 unbind 会停用该角色的自动接棒，auto 重新允许，在下一次授权邀请时生效。enable-cli 仅控制主动指定 via=agy 的 MCP 权限，和无绑定自动建会话分开管理。禁止在未授权时借此启动模型。
+
+```sh
+python3 -B v3_handoff.py status --root "$P"
+python3 -B v3_handoff.py unbind --root "$P" --to neon
+python3 -B v3_handoff.py auto --root "$P" --to neon
+```
+
+若 listener.reason 为 orphaned、old_version、stale 或 no_owner，先检查主程序及白板交接自动化。不要删除锁文件，也不要盲目重发已有任务。升级后旧 MCP 会话如没有 auto_create 字段，请单独刷新该 MCP 或使用新会话。

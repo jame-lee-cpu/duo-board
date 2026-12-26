@@ -1,8 +1,8 @@
 """Explicit, at-most-once handoff of a task pointer. No model polling or retry."""
 import argparse
 from contextlib import closing
-import fcntl
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -14,9 +14,8 @@ import sys
 import time
 import uuid
 if __name__=='__main__':sys.path.insert(0,str(Path(__file__).resolve().parent))
-from v3 import assets,projects,tracking,receipts
+from v3 import assets,projects,tracking,receipts,listener,sessions
 import tempfile
-import threading
 from v3.core import check,key,atomic,check_locks
 
 HOME=Path.home()/'.local/share/astra-neon-board'
@@ -24,7 +23,7 @@ LIMIT=180
 def database(home):
     db=sqlite3.connect(Path(home)/'handoff.sqlite',timeout=8)
     db.row_factory=sqlite3.Row
-    db.executescript(receipts.SCHEMA+"""
+    db.executescript(receipts.SCHEMA+listener.SCHEMA+sessions.SCHEMA+"""
     CREATE TABLE IF NOT EXISTS endpoints(project TEXT,role TEXT,session TEXT UNIQUE,PRIMARY KEY(project,role));
     CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY, project TEXT, board TEXT, task TEXT, recipient TEXT,
       session TEXT, state TEXT, created REAL, changed REAL, UNIQUE(project,board,task));
@@ -36,6 +35,8 @@ def endpoint(home,project,role,session):
     check((role=='astra' and session=='native:'+project) or role in ('neon','astra') and str(uuid.UUID(session))==session,'必须使用已核对的会话 UUID')
     with closing(database(home)) as db,db:
         db.execute('BEGIN IMMEDIATE')
+        db.execute('DELETE FROM auto_blocked WHERE project=? AND role=?',(project,role))
+        db.execute('DELETE FROM auto_sessions WHERE project=? AND role=?',(project,role))
         db.execute('INSERT INTO endpoints VALUES(?,?,?) ON CONFLICT(project,role) DO UPDATE SET session=excluded.session',
                    (project,role,session))
 
@@ -80,7 +81,7 @@ def file_workspace(board,spec):
     return prefix
 
 
-def enqueue(home,board,bid,task,role,recover=False,via=None,replace_uid=None):
+def enqueue(home,board,bid,task,role,recover=False,via=None,replace_uid=None,*,auto=False):
     check(via in (None,'desktop','agy') and (not via or role=='neon'),'仅 Neon 可选择 desktop 或 agy')
     current=job(board,bid,task)
     check(current['state']=='offered' and current['recipient']==role,'仅可提醒未认领的指定接收方')
@@ -98,23 +99,34 @@ def enqueue(home,board,bid,task,role,recover=False,via=None,replace_uid=None):
             recover=True
         if old:
             if not recover:
-                if role=='neon' and receipts.route(old)!=(via or 'desktop'):raise ValueError('已有其他执行端的派发，未重复启动')
+                if role=='neon' and receipts.route(old)!=(via or ('agy' if auto and old['session'].startswith('agy:auto:') else 'desktop')):raise ValueError('已有其他执行端的派发，未重复启动')
                 return old['id']
             check(tracking.transport(old) in ('expired','cancelled','failed'),'可能已经送达，拒绝重复发送，请先核对原会话')
             db.execute('CREATE TABLE IF NOT EXISTS previous_deliveries AS SELECT * FROM deliveries WHERE 0')
             db.execute('INSERT INTO previous_deliveries SELECT * FROM deliveries WHERE id=?',(old['id'],))
             db.execute('DELETE FROM deliveries WHERE id=?',(old['id'],))
         session=db.execute('SELECT session FROM endpoints WHERE project=? AND role=?',(board.project,role)).fetchone()
-        if via=='agy':session=('agy:'+board.project,)
+        cause=None
+        if auto and not session and via is None:
+            check(not db.execute('SELECT 1 FROM auto_blocked WHERE project=? AND role=?',(board.project,role)).fetchone(),'已明确停用自动接收，请重新绑定或启用')
+            sessions.root(home,board)
+            cause='no_binding'
+            if role=='neon':
+                via='agy'
+                session=('agy:auto:'+board.project,)
+            else:
+                session=('native:'+board.project,)
+        elif via=='agy':session=('agy:'+board.project,)
         check(session,'没有为当前项目绑定接收会话，请在原生窗口接棒')
         if role=='neon' and via!='agy':
-            hb=db.execute("SELECT heartbeat FROM service WHERE name='sidecar'").fetchone()
-            check(hb and 0<=time.time()-hb[0]<12,'Sidecar 未就绪，未派发。请直接到桌面端读白板')
+            live=listener.status(db)
+            check(live['live'],'Sidecar 未就绪，未派发。请直接到桌面端读白板 ('+live['reason']+')')
         uid=secrets.token_hex(12)
         now=time.time()
         state='cli_pending' if via=='agy' else 'pending'
         db.execute('INSERT INTO deliveries VALUES(?,?,?,?,?,?,?,?,?)',(uid,board.project,bid,task,role,session[0],state,now,now))
         db.execute('INSERT INTO attempts(id,route) VALUES(?,?)',(uid,receipts.route(dict(session=session[0],recipient=role))))
+        if cause:db.execute('INSERT INTO routing VALUES(?,?)',(uid,cause))
         return uid
 
 def service_for(d,home,file_task):
@@ -165,19 +177,50 @@ def agy_turn(home,board,d,is_file,execute):
     with tempfile.TemporaryDirectory(prefix='duo-receive-') as temp:
         cwd=Path(temp)
         mode=[]
+        automatic=d['session'].startswith('agy:auto:')
+        reuse=None
+        if automatic:
+            cwd=sessions.root(home,board)
+            # Blind proposals must not inherit the previous discussion.
+            if d['task']!='@blind':
+                with closing(database(home)) as db:
+                    old=db.execute("SELECT conversation FROM auto_sessions WHERE project=? AND role='neon' AND folder=?",
+                                   (board.project,str(board.root))).fetchone()
+                if old:reuse=str(uuid.UUID(old[0]))
+            mode=['--conversation',reuse] if reuse else sessions.project_args(cwd)
+            msg='这是当前项目的专用接棒会话。只处理本次明确授权的白板任务。'+msg
         if is_file:
             spec=job(board,d['board'],d['task'])['spec']
-            prefix=file_workspace(board,spec)
-            cwd=board.root/prefix
-            mode=['--mode','accept-edits']
-            msg+='当前 CLI 工作目录是交换区子目录 '+prefix+'，写文件时去掉该前缀，提交时保留前缀。'
+            if automatic:
+                exchange=board.root.relative_to(cwd)
+                msg+='当前工作目录为项目根。只可在 '+str(exchange)+' 内新建契约声明的候选，交付路径相对交换区，不得改源码。'
+                for name in spec.get('outputs',[]):
+                    destination=board.root/assets.relative(name)
+                    check(not any(c in str(destination) for c in '*?[]()\r\n'),'输出路径不能含权限通配符')
+                    rules.append('write_file('+str(destination)+')')
+            else:
+                prefix=file_workspace(board,spec)
+                cwd=board.root/prefix
+                mode=['--mode','accept-edits']
+                msg+='当前 CLI 工作目录是交换区子目录 '+prefix+'，写文件时去掉该前缀，提交时保留前缀。'
         args=[executable,'--no-server','--sandbox',*mode,
               '--settings',json.dumps({'permissions':{'allow':rules}}),
               '--model','gemini-4-neon-high','--print-timeout','1200s',
               '--output-format','stream-json','-p',msg]
-        proc=execute(args,capture_output=True,text=True,cwd=cwd,timeout=1230,
-                     env=dict(os.environ,DUO_CHILD='1'),stdin=subprocess.DEVNULL)
-        return receipts.parse_agy(proc.stdout,proc.stderr,proc.returncode)
+        def launch(argv):
+            return execute(argv,capture_output=True,text=True,cwd=cwd,timeout=1230,
+                           env=dict(os.environ,DUO_CHILD='1'),stdin=subprocess.DEVNULL)
+        proc=launch(args)
+        result=receipts.parse_agy(proc.stdout,proc.stderr,proc.returncode)
+        if reuse and result[:2]==('failed','session') and job(board,d['board'],d['task'])['state']=='offered':
+            # Only a no-turn, no-usage receipt may trigger a fresh CLI invocation.
+            with closing(database(home)) as db,db:
+                db.execute('DELETE FROM auto_sessions WHERE project=? AND conversation=?',(board.project,reuse))
+            proc=launch(args[:3]+sessions.project_args(cwd)+args[3+len(mode):])
+            result=receipts.parse_agy(proc.stdout,proc.stderr,proc.returncode)
+        if automatic and result[0]=='submitted':
+            board.created_session=sessions.identity(proc.stdout)
+        return result
 
 
 def deliver(home,uid,role,execute=subprocess.run,*,via=None):
@@ -189,11 +232,14 @@ def deliver(home,uid,role,execute=subprocess.run,*,via=None):
                 return 'superseded'
         check(d,'未找到此次派发')
         channel=receipts.route(d)
+        auto=db.execute('SELECT cause FROM routing WHERE id=?',(uid,)).fetchone()
         if via and channel!=via:return 'other_route'
         if d['state'] not in ('pending','cli_pending'):return tracking.transport(dict(d,route=channel))
         state='sending'
         if not 0<=time.time()-d['created']<LIMIT:state='expired'
-        if channel!='agy' and not db.execute('SELECT 1 FROM endpoints WHERE project=? AND role=? AND session=?',(d['project'],role,d['session'])).fetchone():
+        if auto and db.execute('SELECT 1 FROM auto_blocked WHERE project=? AND role=?',(d['project'],role)).fetchone():state='cancelled'
+        if auto and auto[0]=='no_binding' and db.execute('SELECT 1 FROM endpoints WHERE project=? AND role=?',(d['project'],role)).fetchone():state='cancelled'
+        if not auto and channel!='agy' and not db.execute('SELECT 1 FROM endpoints WHERE project=? AND role=? AND session=?',(d['project'],role,d['session'])).fetchone():
             state='cancelled'
         is_file_task=False
         try:
@@ -202,7 +248,7 @@ def deliver(home,uid,role,execute=subprocess.run,*,via=None):
             if current['state']!='offered' or current['recipient']!=role:state='cancelled'
             elif d['task']!='@blind':
                 is_file_task=preflight_file_task(board,d['board'],d['task'],current)
-                if channel=='agy' and is_file_task:file_workspace(board,current['spec'])
+                if channel=='agy' and is_file_task and not auto:file_workspace(board,current['spec'])
         except (ValueError,OSError,KeyError):
             state='cancelled'
         db.execute('UPDATE deliveries SET state=?,changed=? WHERE id=?',(state,time.time(),uid))
@@ -216,8 +262,42 @@ def deliver(home,uid,role,execute=subprocess.run,*,via=None):
     except (ValueError,OSError,sqlite3.Error):pass
     why=None
     bill=None
+    guard=None
     try:
+        if channel in ('desktop','queue'):
+            msg=pointer(d,home,file_task=is_file_task)
+            args=(['agentapi','send-message',d['session'],msg] if role=='neon' else
+                  ['codex','queue','--thread',d['session'],'--message',msg,'--resume'])
+            p=execute(args,capture_output=True,text=True,timeout=30,stdin=subprocess.DEVNULL)
+            warning=p.stderr.strip().lower()
+            benign=channel=='desktop' and warning.startswith(('warning:','note:')) and receipts.category(warning)=='client_error'
+            state='submitted' if p.returncode==0 and (not warning or benign) else 'unconfirmed'
+            if p.stderr.strip() or p.returncode:
+                why=receipts.category(p.stderr) if state=='unconfirmed' else 'client_warning'
+                if p.returncode and why=='client_error':why='exit_'+str(p.returncode)
+            if channel=='queue' and p.returncode==0 and 'message was queued, but could not resume' in p.stderr:
+                state,why='queued_only','resume_failed'
+            if sessions.missing(p,channel):
+                state,why='failed','conversation_missing'
+                with closing(database(home)) as db,db:
+                    db.execute('BEGIN IMMEDIATE')
+                    valid=db.execute('SELECT 1 FROM endpoints WHERE project=? AND role=? AND session=?',(board.project,role,d['session'])).fetchone()
+                    blocked=db.execute('SELECT 1 FROM auto_blocked WHERE project=? AND role=?',(board.project,role)).fetchone()
+                    if valid and not blocked and job(board,d['board'],d['task'])['state']=='offered':
+                        channel='agy' if role=='neon' else 'codex'
+                        session=('agy:auto:' if role=='neon' else 'native:')+board.project
+                        db.execute('DELETE FROM endpoints WHERE project=? AND role=? AND session=?',(board.project,role,d['session']))
+                        db.execute("UPDATE deliveries SET session=?,changed=? WHERE id=? AND state='sending'",(session,time.time(),uid))
+                        db.execute("UPDATE attempts SET route=? WHERE id=?",(channel,uid))
+                        db.execute("INSERT OR REPLACE INTO routing VALUES(?,'conversation_missing')",(uid,))
+                        d=dict(d,session=session)
+                        auto=True
         if channel=='agy':
+            if auto:
+                guard=(board.home/'.auto-neon.lock').open('a')
+                fcntl.flock(guard,fcntl.LOCK_EX)
+                if job(board,d['board'],d['task'])['state']!='offered':
+                    raise ValueError('任务已接手')
             state,why,bill=agy_turn(home,board,d,is_file_task,execute)
             progress=job(board,d['board'],d['task'])['state']
             if progress in ('delivered','verified','revealed') and why.startswith('permission'):
@@ -226,19 +306,10 @@ def deliver(home,uid,role,execute=subprocess.run,*,via=None):
                 state,why='unconfirmed','no_delivery'
         elif role=='astra' and d['session']=='native:'+board.project:
             from v3_receiver import receive
-            with closing(projects.connect(home)) as reg:
-                root=reg.execute('SELECT project FROM roots WHERE id=? AND active=1',(board.project,)).fetchone()[0]
+            root=sessions.root(home,board)
+            board.save_session=bool(auto)
             state=receive(board,d,Path(root))
             why='client_finished' if state=='submitted' else 'no_delivery'
-        else:
-            msg=pointer(d,home,file_task=is_file_task)
-            args=(['agentapi','send-message',d['session'],msg] if role=='neon' else
-                  ['codex','queue','--thread',d['session'],'--message',msg,'--resume'])
-            p=execute(args,capture_output=True,text=True,timeout=30,stdin=subprocess.DEVNULL)
-            state='submitted' if p.returncode==0 and not p.stderr.strip() else 'unconfirmed'
-            if state=='unconfirmed':why=receipts.category(p.stderr)
-            if role=='astra' and p.returncode==0 and 'message was queued, but could not resume' in p.stderr:
-                state,why='queued_only','resume_failed'
     except (OSError,subprocess.TimeoutExpired,ValueError,KeyError,sqlite3.Error,StopIteration,TypeError,ImportError,RuntimeError) as exc:
         state='unconfirmed'
         why='timeout' if isinstance(exc,(TimeoutError,subprocess.TimeoutExpired)) else receipts.category(exc)
@@ -247,34 +318,25 @@ def deliver(home,uid,role,execute=subprocess.run,*,via=None):
     if channel=='codex':bill=getattr(board,'native_usage',None)
     with closing(database(home)) as db,db:
         db.execute('UPDATE deliveries SET state=?,changed=? WHERE id=?',(state,time.time(),uid))
+        if (auto and state=='submitted' and getattr(board,'created_session',None) and
+            not db.execute('SELECT 1 FROM auto_blocked WHERE project=? AND role=?',(board.project,role)).fetchone()):
+            db.execute('INSERT OR REPLACE INTO auto_sessions VALUES(?,?,?,?)',
+                       (board.project,role,str(board.root),board.created_session))
         db.execute('UPDATE attempts SET reason=?,usage=?,finished=? WHERE id=?',
                    (why,json.dumps(bill) if bill else None,time.time(),uid))
+    if guard:guard.close()
     try:board.export(d['board'])
     except (OSError,ValueError,sqlite3.Error):pass
     return state
 
 def heartbeat(home):
     with closing(database(home)) as db,db:
-        db.execute("INSERT OR REPLACE INTO service VALUES('sidecar',?)",(time.time(),))
+        listener.pulse(db,os.getppid(),listener.VERSION)
+
 
 def listen(home):
-    check(shutil.which('agentapi'),'必须由官方 Antigravity Sidecar 启动')
-    with (Path(home)/'listener.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        def pulse():
-            while True:
-                try:heartbeat(home)
-                except (OSError,sqlite3.Error):pass
-                time.sleep(2)
-        threading.Thread(target=pulse,daemon=True).start()
-        while True:
-            try:
-                with closing(database(home)) as db:
-                    row=db.execute("SELECT id FROM deliveries WHERE recipient='neon' AND state='pending' ORDER BY created LIMIT 1").fetchone()
-                if row:deliver(home,row[0],'neon',via='desktop')
-            except (OSError,sqlite3.Error,ValueError,KeyError) as exc:
-                print('白板监听暂时不可用',type(exc).__name__,file=sys.stderr)
-            time.sleep(2)
+    return listener.run(home,database,deliver)
+
 
 def cli_enabled(home,project):
     with closing(database(home)) as db:
@@ -283,13 +345,16 @@ def cli_enabled(home,project):
 
 def health(home,board):
     with closing(database(home)) as db:
-        active=db.execute("SELECT heartbeat FROM service WHERE name='sidecar'").fetchone()
-        return dict(project=board.project,agy_enabled=bool(db.execute('SELECT 1 FROM cli_optin WHERE project=?',(board.project,)).fetchone()),astra_native=bool(db.execute('SELECT 1 FROM endpoints WHERE project=? AND session=?',(board.project,'native:'+board.project)).fetchone()),sidecar_live=bool(active and 0<=time.time()-active[0]<12),
+        active=listener.status(db)
+        blocked={x[0] for x in db.execute('SELECT role FROM auto_blocked WHERE project=?',(board.project,))}
+        return dict(project=board.project,auto_create=[r for r in ('astra','neon') if r not in blocked],agy_enabled=bool(db.execute('SELECT 1 FROM cli_optin WHERE project=?',(board.project,)).fetchone()),astra_native=bool(db.execute('SELECT 1 FROM endpoints WHERE project=? AND session=?',(board.project,'native:'+board.project)).fetchone()),sidecar_live=active['live'],listener=active,
                     endpoints=[d[0] for d in db.execute('SELECT role FROM endpoints WHERE project=?',(board.project,))])
 
 def show(home,board):
     result=health(home,board)
     with closing(database(home)) as db:
+        result['created_sessions']=[dict(role=r[0],conversation=r[1]) for r in db.execute(
+            'SELECT role,conversation FROM auto_sessions WHERE project=?',(board.project,))]
         records=[]
         views={}
         for x in db.execute('SELECT id,board,task,recipient,state,created,changed,session FROM deliveries WHERE project=?',(board.project,)):
@@ -299,7 +364,7 @@ def show(home,board):
                 if x['board'] not in views:
                     views[x['board']]={v['task']:v for v in tracking.records(board,x['board'])}
                 v=views[x['board']][x['task']]
-                row.update(phase=v['phase'],note=v['note'],hint=v['hint'],route=v.get('route'),reason=v.get('reason'),usage=v.get('usage'),continuation=v.get('continuation'))
+                row.update(phase=v['phase'],receipt=v['receipt'],session_reason=v['session_reason'],note=v['note'],hint=v['hint'],route=v.get('route'),reason=v.get('reason'),usage=v.get('usage'),continuation=v.get('continuation'))
                 row['task_state']=job(board,x['board'],x['task'])['state']
             except (KeyError,ValueError):row['task_state']='unknown'
             records.append(row)
@@ -309,12 +374,19 @@ def wake(home,board,bid,task,role,recover=False,via=None):
     check(not os.environ.get('DUO_CHILD'),'禁止接收端递归派发')
     check(board.actor in ('neon','astra') and board.actor!=role,'不能自我派发')
     if role=='astra':
-        check(health(home,board)['astra_native'],'MCP 反向唤醒需要已登记独立接收端')
+        health_state=health(home,board)
+        check('astra' in health_state['endpoints'] or 'astra' in health_state['auto_create'],'未启用 Codex 接收端')
         check(Path(home).resolve()==HOME.resolve(),'独立接收端只使用本机正式登记目录')
     if via=='agy':
         check(Path(home).resolve()==HOME.resolve() and cli_enabled(home,board.project),'请先在本机为本项目启用 agy')
-    uid=enqueue(home,board,bid,task,role,recover,via)
-    if role=='astra' or via=='agy':
+    if role=='neon' and via is None and 'neon' not in health(home,board)['endpoints']:
+        check(Path(home).resolve()==HOME.resolve(),'独立接收端只使用本机正式登记目录')
+    uid=enqueue(home,board,bid,task,role,recover,via,auto=True)
+    with closing(database(home)) as db:
+        target=db.execute('SELECT * FROM deliveries WHERE id=?',(uid,)).fetchone()
+        if not target:return dict(id=uid,status='superseded')
+        selected=receipts.route(target)
+    if role=='astra' or selected=='agy':
         try:
             subprocess.Popen([sys.executable,'-I','-B',str(Path(__file__).resolve()),'receive','--uid',uid,'--to',role],
                              stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
@@ -327,7 +399,7 @@ def wake(home,board,bid,task,role,recover=False,via=None):
         row=db.execute('SELECT * FROM deliveries WHERE id=?',(uid,)).fetchone()
     if not row:return dict(id=uid,recipient=role,status='superseded')
     state=tracking.transport(dict(row,route=receipts.route(row)))
-    return dict(id=uid,recipient=role,route=receipts.route(row),
+    return dict(id=uid,recipient=role,route=receipts.route(row),auto_create=row['session'].startswith(('agy:auto:','native:')),
                 status='scheduled' if state in ('pending','cli_pending','sending') else state)
 
 def reconcile(home,board,uid,receipt):
@@ -358,14 +430,16 @@ def stage(home):
     if not target.exists():shutil.copyfile(source,target)
     check(target.read_bytes()==source.read_bytes(),'交接程序版本不符')
     spec={'display_name':'Astra Neon 白板交接','description':'仅传递已明确派发的本机 V3 任务编号，未派发时不调用模型。',
-          'command':str(home/'venv/bin/python'),'args':['-I','-B',str(target),'listen'],'restart_policy':'never'}
+          'command':str(home/'venv/bin/python'),'args':['-I','-B',str(target),'listen'],'restart_policy':'on-failure'}
+    with closing(database(home)) as db,db:
+        db.execute('INSERT OR REPLACE INTO listener_target VALUES(1,?)',(release.name,))
     atomic(side/'sidecar.json',json.dumps(spec,ensure_ascii=False,indent=2))
     return str(side)
 
 if __name__=='__main__':
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['bind','unbind','status','send','stage','listen','receive','enable-cli','disable-cli','switch','reconcile'])
+    p.add_argument('action',choices=['bind','unbind','status','send','stage','listen','receive','enable-cli','disable-cli','switch','reconcile','auto'])
     p.add_argument('--root',type=Path,default=Path.cwd())
     p.add_argument('--to',choices=['astra','neon'])
     p.add_argument('--via',choices=['desktop','agy'])
@@ -404,16 +478,23 @@ if __name__=='__main__':
                 a.session='native:'+board.project
             if not a.session:p.error('请指定 --session UUID')
             endpoint(HOME,board.project,a.to,a.session)
+        if a.action=='auto':
+            with closing(database(HOME)) as db,db:
+                db.execute('DELETE FROM auto_blocked WHERE project=? AND role=?',(board.project,a.to))
         if a.action=='unbind':
             with closing(database(HOME)) as db,db:
                 db.execute('DELETE FROM endpoints WHERE project=? AND role=?',(board.project,a.to))
+                db.execute('DELETE FROM auto_sessions WHERE project=? AND role=?',(board.project,a.to))
+                db.execute('INSERT OR IGNORE INTO auto_blocked VALUES(?,?)',(board.project,a.to))
                 db.execute("UPDATE deliveries SET state='cancelled' WHERE project=? AND recipient=? AND state='pending'",(board.project,a.to))
         result_code=0
         if a.action in ('send','switch'):
             if not a.board or not a.task:p.error('请指定 --board 以及 --task 或 --blind')
             if a.action=='switch' and (not a.uid or not a.via or a.recover):p.error('改派需要原 --uid 和 --via，不可同时恢复')
-            uid=enqueue(HOME,board,a.board,a.task,a.to,a.recover,a.via,a.uid if a.action=='switch' else None)
-            if a.to=='astra' or a.via=='agy':
+            uid=enqueue(HOME,board,a.board,a.task,a.to,a.recover,a.via,a.uid if a.action=='switch' else None,auto=True)
+            with closing(database(HOME)) as db:
+                target=db.execute('SELECT * FROM deliveries WHERE id=?',(uid,)).fetchone()
+            if a.to=='astra' or (target and receipts.route(target)=='agy'):
                 state=deliver(HOME,uid,a.to,via=a.via)
                 if state!='submitted':
                     print('未确认完成，请查看 status',state,file=sys.stderr)

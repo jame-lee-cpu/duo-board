@@ -75,10 +75,14 @@ def enrich(db,rows):
         return
     by_id={r['id']:r for r in rows}
     ids=list(by_id)
+    routed=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='routing'").fetchone()
     resumed=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='continuations'").fetchone()
     for i in range(0,len(ids),400):
         batch=ids[i:i+400]
         sql='SELECT id,route,reason,usage,finished FROM attempts WHERE id IN ('+','.join('?'*len(batch))+')'
+        if routed:
+            for uid,cause in db.execute('SELECT id,cause FROM routing WHERE id IN ('+','.join('?'*len(batch))+')',batch):
+                by_id[uid]['session_reason']=cause
         if resumed:
             for uid,raw in db.execute('SELECT id,usage FROM continuations WHERE id IN ('+','.join('?'*len(batch))+')',batch):
                 by_id[uid]['continuation']=json.loads(raw)

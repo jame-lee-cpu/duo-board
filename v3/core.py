@@ -510,6 +510,9 @@ class Board:
                 phase=tracking.PHASE.get(receipt['phase'],'等待另一方')
                 label=tracking.LABEL.get(receipt['transport'],'无投递记录')
                 line=f'{name} · {label} · {phase}'
+                if receipt.get('receipt')=='received':line+=' · 已有接收凭据'
+                if receipt.get('receipt')=='complete':line+=' · 已收到成果'
+                if receipt.get('session_reason'):line+=' · 自动匹配会话'
                 if receipt.get('route'):line+=' · '+receipt['route']
                 if receipt.get('reason') and receipt['reason']!='client_finished':line+=' · '+receipt['reason']
                 if receipt['recipient']:line+=' · '+receipt['recipient'].title()
