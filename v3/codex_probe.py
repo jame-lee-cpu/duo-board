@@ -1,5 +1,6 @@
 """Run fixed MCP smoke checks via an ephemeral local Codex app-server thread, without a model turn."""
 import argparse
+import sys
 import subprocess
 import json
 from pathlib import Path
@@ -8,6 +9,8 @@ import time
 from contextlib import contextmanager
 
 ROOT=Path(__file__).resolve().parents[1]/'V3验收'
+sys.path.insert(0,str(ROOT.parent))
+from v3 import paging
 NAME='astra_neon_board'
 
 @contextmanager
@@ -46,7 +49,15 @@ def client(name=NAME):
             kwargs.setdefault('project_id',json.loads((ROOT/'BOARD.json').read_text())['project_id'])
             obj=rpc('mcpServer/tool/call',threadId=tid,server=name,tool=tool,arguments=kwargs)
             if obj.get('isError'):raise ValueError(obj['content'][0]['text'][:200])
-            return json.loads(obj['content'][0]['text'])
+            value=json.loads(obj['content'][0]['text'])
+            if 'page_id' not in value:return value
+            parts=[value]
+            while not parts[-1]['complete']:
+                args=dict(project_id=kwargs['project_id'],board_id=kwargs['board_id'],**paging.cursor(parts[-1]))
+                out=rpc('mcpServer/tool/call',threadId=tid,server=name,tool='board_read',arguments=args)
+                if out.get('isError'):raise ValueError(out['content'][0]['text'][:200])
+                parts.append(json.loads(out['content'][0]['text']))
+            return paging.combine(parts)
         call.thread_id=tid
         yield call
     finally:

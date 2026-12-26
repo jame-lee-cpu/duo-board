@@ -132,3 +132,48 @@ python3 -B v3_admin.py recall --root "$P" --board next --query 空行
 ```
 
 另一会话在公开板用 `board_read(recall="空行")` 按需查询，核对范围和依据后用 memory 的 reuse 动作记录复用原因与当前版本。新证据使经验过时时，用户可用 retire 停用。CLI recall --history 可核对待批和停用历史。限定收件入口不能检索或写入项目经验。经验文本是参考材料，不能授予执行权限。
+
+## 10. 分片读取与续读
+
+`board_read` 的小回复保持原格式。大回复会返回一个固定版本的 JSON 文档片段，包含 page_id、sha256、offset、next_offset、total_chars、text、codec、complete。回复以 UTF-8 转义后的体积控制分片，默认每片最多 1600 个 Unicode 码点。要直接看某条消息，传 event_seq 指定已公开事件号，0 表示题面。查看单条正文不等于已读其前面的事件。
+
+```python
+# read 是调用方的 board_read 封装，已绑定同一 project_id 和 board_id
+from v3 import paging
+
+first = read(event_seq=28, length=1200)
+parts = [first]
+while not parts[-1]["complete"]:
+    parts.append(read(**paging.cursor(parts[-1])))
+document = paging.combine(parts)
+```
+
+- 普通查询收到 page_id 时也按上例续读。续页只传项目号、板号、page_id、sha256、offset 和可选 length。offset 使用上一片返回的 next_offset，切勿按字节估算。保存已收到的片段和游标，断线后可用同一 offset 重取，替换本地对应位置。禁止跳过未返回的区间。
+- 最后一片到达后校验完整 UTF-8 摘要，再按 codec 解析。只有连续读取的事件页可以确认 through。since 是事件号，不是字符位置。Python 探针和 SDK 验收示例已经自动组装并校验。
+- 快照限定项目、板、角色及主服务或受限入口。每组最多保留 16 个最近快照，24 小时后不可续读，下一次新建快照时清理过期行。失效后从头读，勿把不同版本拼在一起。单个序列化快照上限 32 MiB，超限时减小 limit 或按单事件取正文。只读取公开事件，不读密封稿。
+
+## 11. 桌面与 CLI 共用派发记录
+
+正常使用仍选桌面。需改用官方 Neon High CLI 时，先用本机命令为当前项目显式选择加入，再由授权的发起方在主服务 board_post 上指定 wake=true 和 via="agy"。不传 via 时仍走桌面。收件入口不能派发。没有授权时不执行。以下操作互为可选路径，不应对同一任务全部执行。
+
+```sh
+python3 -B v3_handoff.py status --root "$P"
+# 开放或关闭本项目通过 MCP 选择 agy 的能力
+python3 -B v3_handoff.py enable-cli --root "$P"
+python3 -B v3_handoff.py disable-cli --root "$P"
+# 仅当任务已建卡且尚未发出时，本地操作者可以直接指定一次 CLI
+python3 -B v3_handoff.py send --root "$P" --board build --task impl --to neon --via agy
+# 改派只接受仍在队列中、未启动、原交接号完全一致的请求
+python3 -B v3_handoff.py switch --root "$P" --board build --task impl --to neon --via desktop --uid "$OLD_ID"
+```
+
+- 两端争用同一条记录，程序在启动模型前用写事务取得执行权。旧进程不能消费新 CLI 专用队列。改派失败时事务回滚。旧任务已发送、运行中、状态不确定、超时未核实均拒绝改派，先核查原端点。明确启动失败、取消或过期时可按原流程显式恢复，不自动重试。该协议只覆盖通过本服务的派发，不对外部计费或手动另开聊天承诺恰好一次。
+- 文字任务在临时目录只读题面和获准上下文，适合独立答复。需要原生项目能力时用桌面。CLI 文件任务只用于专门准备的交换子目录，paths 和 outputs 必须都在同一子目录内，禁止将实际仓库、配置或未授权材料放进去。CLI 使用本次会话的 MCP 允许规则，文件模式允许在工作副本编辑，其他审批仍可能失败。不会在主机自动执行板上给出的命令。运行前请确认客户端版本、信任边界和本机网络。
+- 观察 route、reason、phase 和实际交付。CLI 执行结束只代表进程终止，结果仍要读板。权限拒绝、连接异常、地区不支持、没有可核实交付等均有单独提示。用户手动执行 send 已明确选择命令行，不需要预先启用 MCP 路由。
+- Codex 原生接收端的大题面使用 v3_read 继续获取，读完才允许交付。旧桌面进程需要重新加载服务才认识新参数。
+
+## 12. 用量口径
+
+查看 board_read(status_only=true) 的 stats.observed_usage 或 v3_admin.py stats。按执行端汇总每次交接的实测回执，分列尝试次数、取得回执的次数、各字段覆盖率及总量。恢复产生的新尝试独立计入。仅记录官方 agy 本轮最终结果的数字字段，Codex App Server 采用本次独立线程的最新累计值。避免累加中间快照。桌面指针投递通常没有模型用量，显示未知。首投揭示前不显示实测用量。
+
+缓存读、推理、输入、输出、总量按客户端原始定义分列，不能直接相加。参与者自报 usage 单独保留，不与实测合计，不推算订阅额度、成本或节省比例。只持久化白名单数值、执行端和脱敏原因代码，不保存 CLI 原始输出或环境变量。

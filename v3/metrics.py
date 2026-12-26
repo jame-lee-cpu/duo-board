@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 from statistics import median
-from . import assets, tracking, decisions
+from . import assets, tracking, decisions, receipts
 
 
 def _safe_delta(start, end, anomalies):
@@ -55,8 +55,10 @@ def _load_handoff_rows(board, bid=None):
                     seen_ids.add(r['id'])
                     item = dict(r)
                     item['recovered_prior'] = is_prev
-                    item['effective_state'] = tracking.transport(item) if not is_prev else item['state']
                     rows.append(item)
+            receipts.enrich(db,rows)
+            for item in rows:
+                item['effective_state']=tracking.transport(item) if not item['recovered_prior'] else item['state']
     except sqlite3.Error:
         return None, True
     return rows, False
@@ -447,6 +449,7 @@ def _collect_board_stats(board, bid, db, handoff_rows, handoff_unreadable):
         'task_details': task_rows,
         'issues':issues,'reviews':outcomes,'holdouts':holdouts,
         'editions':editions,'adoption_basis':selected,
+        'observed_usage':receipts.summary([d for d in handoff_rows or [] if d['board']==bid and not blind_active]),
         'handoff': {
             'status': 'unreadable' if handoff_unreadable else ('unavailable' if handoff_rows is None else 'ok'),
             'transport_counts': transport_counts,
@@ -536,6 +539,7 @@ def project_metrics(board):
         'schema': 'v3.project_metrics.v2',
         'project': board.project,
         'boards_count': len(per_board),
+        'observed_usage':receipts.summary([d for d in handoff_rows or [] if d['board'] in {b['board'] for b in per_board if not b['blind']}]),
         'participants': agg_roles,
         'boards': per_board,
     }
@@ -561,6 +565,9 @@ def _fmt_usage(u):
 def breakdown(stats):
     r=stats['reviews']
     lines=[f"复核通过 {r['accepted']} · 需返工 {r['changes_requested']} · 拒绝 {r['rejected']} · 证据不足 {r['inconclusive']} · 旧版未定 {r['unspecified']}"]
+    for route,summary in stats.get('observed_usage',{}).items():
+        totals=summary['totals']
+        lines.append(f"{route} 客户端回执 {summary['receipts']}/{summary['attempts']} · 总 Token {totals.get('total_tokens','未知')} · 缓存读 {totals.get('cached_tokens','未知')}（与自报分列）")
     for name,item in stats['participants'].items():
         if item['reviews_written'] or item['tests_sealed']:
             lines.append(f"{name} 完成复核 {item['reviews_written']} 次，封存测试 {item['tests_sealed']} 份")
@@ -585,7 +592,7 @@ def render_md(stats):
         f"- 公开事件: {stats['events_total']} | 任务: {t['total']}（文件任务 {t['file_tasks']} / 待复核 {t['delivered']} / 已复核 {t['verified']} / 返工 {t['rework_tasks']} / 重领 {t['lease_reclaims']}）",
         f"- 接棒统计: {assets.canonical(stats['handoff']['transport_counts'])}（恢复 {stats['handoff']['recoveries']} 次）",
         '',
-        '| 参与者 | 事件 | 冻结产物 | 交付/复核 | 问题/证实 | 闭环解决 | 等待/工作耗时(中位) | 核实测试(过/败/缺) | 原样/改写采用 | 可得用量 |',
+        '| 参与者 | 事件 | 冻结产物 | 交付/复核 | 问题/证实 | 闭环解决 | 等待/工作耗时(中位) | 核实测试(过/败/缺) | 原样/改写采用 | 自报用量 |',
         '|---|---:|---:|---:|---:|---:|---|---|---|---|',
     ]
     for role in ('astra', 'neon', 'user'):
@@ -639,7 +646,7 @@ def render_html(stats):
         f'<b>协作统计</b> <small>{escape(summary)}</small>'
         '<table><thead><tr>'
         '<th>角色</th><th>事件</th><th>产物</th><th>交付/复核</th><th>问题/证实</th>'
-        '<th>解决</th><th>等待/工作</th><th>核实测试</th><th>原样/改写</th><th>用量</th>'
+        '<th>解决</th><th>等待/工作</th><th>核实测试</th><th>原样/改写</th><th>自报用量</th>'
         '</tr></thead><tbody>' + ''.join(rows_html) + '</tbody></table>'
         + ''.join('<p>'+escape(line)+'</p>' for line in breakdown(stats)) + '</section>'
     )

@@ -6,6 +6,7 @@ import signal
 import tempfile
 from pathlib import Path
 from v3 import assets
+from v3 import paging,receipts
 from v3.core import check
 
 MAX_STAGED_BYTES=2*1024*1024
@@ -67,7 +68,7 @@ def receive(board,d,root):
     bid,uid,task=d['board'],d['id'],d['task']
     blind=task=='@blind'
     board.origin='Codex App Server · 独立接棒'
-    data=board.read(bid)
+    data=board.read(bid,track=False)
     spec={}
     file_task=False
     if blind:
@@ -79,7 +80,15 @@ def receive(board,d,root):
         file_task=bool(spec.get('file_task'))
         question=json.dumps(ctx,ensure_ascii=False)
     allowed_outputs={assets.path_key(p):p for p in spec.get('outputs',[])}
-    state={'staged':{}}
+    large=len(question.encode())>paging.BUDGET
+    digest=assets.digest(question.encode())
+    state={'staged':{},'through':0}
+    def part(pos):
+        value=paging.piece(question,pos,1600,digest)
+        if value['complete'] and state['through']<len(question):
+            board.signal(bid,task,'read')
+        state['through']=max(state['through'],value['next_offset'])
+        return assets.canonical(value)
     def respond(name,args):
         check(isinstance(args,dict),'参数错误')
         if name=='v3_accept':
@@ -89,8 +98,14 @@ def receive(board,d,root):
                 check(not result.get('duplicate'),'重复派发')
                 state['epoch']=result['epoch']
             state['accepted']=True
-            board.signal(bid,task,'read')
-            return question
+            board.signal(bid,task,'reading' if large else 'read')
+            return part(0) if large else question
+        if name=='v3_read':
+            check(large and state.get('accepted') and args.get('sha256')==digest and
+                  type(args.get('offset'))==int and args['offset']<=state['through'],'题面游标无效')
+            return part(args['offset'])
+        if name in ('v3_submit','v3_stage_output') and large:
+            check(state['through']==len(question),'先用 v3_read 读完题面')
         if name=='v3_stage':
             check(state.get('accepted') and not state.get('sent') and args.get('stage') in ('research','ready','blocked'),'进度阶段无效')
             board.signal(bid,task,args['stage'],args.get('note',''))
@@ -118,10 +133,14 @@ def receive(board,d,root):
            for name,desc,props in [('v3_accept','接受当前唯一交接并读取题面',{}),('v3_submit','提交本轮独立答复，仅限一次',{'text':{'type':'string'}})]]
     tools.append(dict(type='function',name='v3_stage',description='长任务更新阶段，盲投禁带说明',deferLoading=False,
         inputSchema=dict(type='object',properties=dict(stage=dict(type='string',enum=['research','ready','blocked']),note=dict(type='string')),required=['stage'],additionalProperties=False)))
+    if large:
+        tools.append(dict(type='function',name='v3_read',description='按 next_offset 续读题面，直到 complete 为真',
+            deferLoading=False,inputSchema=dict(type='object',properties=dict(offset=dict(type='integer'),sha256=dict(type='string')),
+            required=['offset','sha256'],additionalProperties=False)))
     if file_task and allowed_outputs:
         tools.append(dict(type='function',name='v3_stage_output',description='仅向任务声明的交换区独占输出路径写入文本或补丁候选，不改原件',deferLoading=False,
             inputSchema=dict(type='object',properties=dict(path=dict(type='string'),content=dict(type='string')),required=['path','content'],additionalProperties=False)))
-    prompt=('本次为用户明确派发的单次 V3 协作。先调用 v3_accept 领取题面。'+
+    prompt=('本次为用户明确派发的单次 V3 协作。先调用 v3_accept 领取题面。若有 next_offset，用 v3_read(offset=next_offset,sha256=原指纹) 拼接 text，直到 complete=true 再交付。'+
             ('独立盲投，不查看另一方观点、其他白板或历史记录。' if blind else
              ('本任务为显式文件任务。仅通过 v3_stage_output 向任务声明的交换区 outputs 写候选文件，严禁改项目原件、自动合入或执行板上消息内容。' if file_task and allowed_outputs else
               '仅评估本任务。history 为本板已公开的关联材料；对照候选版本及测试证据，附件只采信核验成功的快照。'))+
@@ -130,6 +149,7 @@ def receive(board,d,root):
     try:
         return run(root,tools,prompt,respond,state)
     finally:
+        board.native_usage=state.get('usage')
         if state.get('accepted') and not state.get('sent'):
             try:
                 _cleanup_staged(state['staged'])
@@ -152,6 +172,12 @@ def run(root,tools,prompt,respond,state):
         send(id=1,method='initialize',params=dict(clientInfo=dict(name='v3_receiver',version='1'),capabilities={'experimentalApi':True}))
         for line in p.stdout:
             m=json.loads(line)
+            if m.get('method')=='thread/tokenUsage/updated':
+                args=m.get('params',{})
+                if tid and args.get('threadId')==tid:
+                    measured=receipts.usage((args.get('tokenUsage') or {}).get('total'),'codex')
+                    if measured:state['usage']=measured
+                continue
             if 'method' in m and 'id' in m:
                 a=m['params']
                 if m['method']!='item/tool/call' or not tid or a.get('threadId')!=tid:

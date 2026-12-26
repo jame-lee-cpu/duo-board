@@ -8,7 +8,7 @@ import re
 import sqlite3
 import tempfile
 import time
-from . import assets, metrics, tracking, decisions, memory
+from . import assets, metrics, tracking, decisions, memory, paging
 
 ROLES=('astra','neon')
 KINDS=('proposal','message','challenge','idea','evidence','task','progress','deliver','verify')
@@ -78,7 +78,7 @@ class Board:
         with (self.home/'.schema.lock').open('a') as lock, closing(self.connect()) as db:
             fcntl.flock(lock,fcntl.LOCK_EX)
             db.execute('PRAGMA journal_mode=WAL')
-            db.executescript(SCHEMA+tracking.SCHEMA+memory.SCHEMA)
+            db.executescript(SCHEMA+tracking.SCHEMA+memory.SCHEMA+paging.SCHEMA)
 
     def connect(self):
         db=sqlite3.connect(self.database,timeout=10,isolation_level=None)
@@ -374,7 +374,7 @@ class Board:
                 out.append(item)
             return dict(project=self.project,role=self.actor,boards=out)
 
-    def read(self,board,since=0,ack=None,verify=False,limit=32):
+    def read(self,board,since=0,ack=None,verify=False,limit=32,*,track=True):
         check(type(since)==int and since>=0 and 1<=limit<=100,'无效读位置')
         with closing(self.connect()) as db,db:
             db.execute('BEGIN IMMEDIATE')
@@ -403,7 +403,7 @@ class Board:
             item['body']=json.loads(item['body'])
             for obj in item['body'].get('artifacts',[]):
                 assets.verify(self.root,self.store,obj,verify)
-        if items and since<=upto and items[-1]['seq']>upto:
+        if track and items and since<=upto and items[-1]['seq']>upto:
             with closing(self.connect()) as page:
                 page.execute('INSERT INTO pages VALUES(?,?,?) ON CONFLICT(board,actor) DO UPDATE SET upto=max(upto,excluded.upto)',
                              (board,self.actor,items[-1]['seq']))
@@ -449,7 +449,7 @@ class Board:
         return out
 
     def signal(self,board,task,phase,note='',delivery=None):
-        check(phase in ('read','research','ready','blocked','aborted'),'无效阶段')
+        check(phase in ('reading','read','research','ready','blocked','aborted'),'无效阶段')
         check(isinstance(note,str) and len(note)<=180,'进度说明最多 180 字')
         with closing(self.connect()) as db,db:
             db.execute('BEGIN IMMEDIATE')
@@ -465,7 +465,7 @@ class Board:
                 record=next((x for x in tracking.records(self,board) if x['task']==task),None)
                 check(record and record['id']==delivery and record['recipient']==self.actor and record['transport'] not in ('cancelled','expired','failed'),'交接号不符')
             prior=db.execute('SELECT phase FROM stages WHERE board=? AND task=?',(board,task)).fetchone()
-            if phase=='read' and prior and prior[0] not in ('approval','aborted'):return
+            if phase in ('reading','read') and prior and prior[0] not in ('approval','aborted','reading'):return
             tracking.stage(db,board,task,self.actor,phase,note)
         try:self.export(board)
         except (OSError,sqlite3.Error):pass
@@ -510,6 +510,8 @@ class Board:
                 phase=tracking.PHASE.get(receipt['phase'],'等待另一方')
                 label=tracking.LABEL.get(receipt['transport'],'无投递记录')
                 line=f'{name} · {label} · {phase}'
+                if receipt.get('route'):line+=' · '+receipt['route']
+                if receipt.get('reason') and receipt['reason']!='client_finished':line+=' · '+receipt['reason']
                 if receipt['recipient']:line+=' · '+receipt['recipient'].title()
                 if receipt['changed']:line+=' · '+time.strftime('%H:%M:%S',time.localtime(receipt['changed']))
                 if receipt['note']:line+=' · '+receipt['note']

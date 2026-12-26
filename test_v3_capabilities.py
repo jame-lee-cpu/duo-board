@@ -520,7 +520,7 @@ class PatchVerifyTests(TestCase):
         src_root = Path(__file__).resolve().parent
         mini_manifest = [
             'v3/__init__.py', 'v3/assets.py', 'v3/core.py', 'v3/storage.py', 'v3/tracking.py',
-            'v3/decisions.py', 'v3/memory.py', 'v3/metrics.py', 'v3/sandbox.py', 'v3/patch_verify.py', 'test_board_v3.py',
+            'v3/receipts.py','v3/paging.py','v3/decisions.py', 'v3/memory.py', 'v3/metrics.py', 'v3/sandbox.py', 'v3/patch_verify.py', 'test_board_v3.py',
         ]
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

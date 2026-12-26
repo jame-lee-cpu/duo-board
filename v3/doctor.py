@@ -6,7 +6,7 @@ import json
 import sys
 import tempfile
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from v3 import projects
+from v3 import projects,paging
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
@@ -25,7 +25,15 @@ async def call(client,name,expect=False,**args):
     args.setdefault('project_id',client.project_id)
     result=await client.call_tool(name,args)
     assert bool(result.isError)==expect, str(result.content)[:400]
-    if not expect:return json.loads(result.content[0].text)
+    if expect:return
+    first=json.loads(result.content[0].text)
+    if 'page_id' not in first:return first
+    parts=[first]
+    while not parts[-1]['complete']:
+        item=await client.call_tool('board_read',dict(project_id=args['project_id'],board_id=args['board_id'],**paging.cursor(parts[-1])))
+        assert not item.isError
+        parts.append(json.loads(item.content[0].text))
+    return paging.combine(parts)
 
 async def main():
     with tempfile.TemporaryDirectory() as temp:
@@ -131,6 +139,11 @@ async def main():
             await call(scoped,'board_read',True,**bid,recall='anything')
             await call(a,'board_post',True,**bid,request_id='no-approval',kind='memory',text='approve',
                        detail=dict(id='X',action='approve',version=1))
+            text='示例 👩🏽‍💻 𝄞 é\n'*1500
+            receipt=await call(n,'board_post',**bid,kind='message',text=text,request_id='long-text')
+            assert await call(a,'board_read',**bid,event_seq=receipt['seq'])==text
+            page=await call(a,'board_read',**bid,since=receipt['seq']-1)
+            assert page['events'][0]['body']['text']==text
             projects.disable(home,another)
             await call(n,'board_list',True,project_id=second.project)
             print('PASS: three stdio servers, scoped review, six tools, recovery, status, candidate outputs, blind reveal, read ack, retained file, claim, verification, reverse')

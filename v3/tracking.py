@@ -3,6 +3,7 @@ from contextlib import closing
 import sqlite3
 import time
 import json
+from . import receipts
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pages(board TEXT,actor TEXT,upto INTEGER,PRIMARY KEY(board,actor));
@@ -13,10 +14,10 @@ CREATE TABLE IF NOT EXISTS stages(board TEXT,task TEXT,actor TEXT,phase TEXT,not
 CREATE TABLE IF NOT EXISTS stage_log(id INTEGER PRIMARY KEY AUTOINCREMENT,board TEXT,task TEXT,actor TEXT,phase TEXT,at REAL);
 CREATE INDEX IF NOT EXISTS stage_log_board ON stage_log(board,task,id);
 """
-LABEL = dict(pending='等待发送',sending='发送中',submitted='接口已提交',queued_only='已排队，未唤醒',
+LABEL = dict(cli_pending='等待 CLI',pending='等待发送',sending='发送中',submitted='接口已提交',queued_only='已排队，未唤醒',
              expired='已超时',cancelled='已取消',unconfirmed='投递未确认',unsent='未投递',
              unknown='请核实原会话',failed='启动失败',stopped='已中断')
-PHASE = dict(approval='待审批（桌面已核对）',read='已读取',research='正在研究',ready='待提交',blocked='遇阻',aborted='已中断',
+PHASE = dict(reading='分片读取中',approval='待审批（桌面已核对）',read='已读取',research='正在研究',ready='待提交',blocked='遇阻',aborted='已中断',
              delivered='已交付',verified='已复核',revealed='双方已揭示',
              expired='租约已过期',claimed='已认领',working='进行中',offered='待认领')
 def job_state(row,now=None):
@@ -26,8 +27,8 @@ def job_state(row,now=None):
 
 def transport(row,now=None):
     now=time.time() if now is None else now
-    if row['state']=='pending' and now-row['created']>=180:return 'expired'
-    if row['state']=='sending' and now-row['changed']>(960 if row['recipient']=='astra' else 45):
+    if row['state'] in ('pending','cli_pending') and now-row['created']>=180:return 'expired'
+    if row['state']=='sending' and now-row['changed']>(960 if row['recipient']=='astra' else 1260 if 'route' in row.keys() and row['route']=='agy' else 45):
         return 'unknown'
     return row['state']
 
@@ -64,6 +65,7 @@ def records(board,bid):
                 deliveries={r['task']:dict(r) for r in db.execute(
                     'SELECT id,task,recipient,state,created,changed FROM deliveries WHERE project=? AND board=?',
                     (board.project,bid))}
+                receipts.enrich(db,list(deliveries.values()))
         except sqlite3.Error:unreadable=True
     result=[]
     for task in sorted(set(jobs)|set(intents)|set(deliveries)|set(stages)):
@@ -87,11 +89,14 @@ def records(board,bid):
                  id=d['id'] if d else None,phase=phase,note=event.get('note',''),changed=at,
                  expires=j['expires'] if j and j['state'] in ('claimed','working') else 0,
                  check_approval_after=at+45 if waiting else 0)
+        row.update(route=d.get('route','legacy') if d else None,
+                   reason=d.get('reason') if d else None,
+                   usage=d.get('usage') if d and not info['blind'] else None)
         row['hint']=''
         if phase in ('revealed','delivered','verified'):pass
         elif waiting and now>=at+45:row['hint']='未收到读取回执，请检查接收窗口和审批'
         elif state in ('unknown','unconfirmed','queued_only'):row['hint']='先核对原会话，勿重复派发'
         elif state in ('unsent','failed','expired','cancelled') and phase in ('','offered'):row['hint']='未送达，可明确恢复'
-        elif phase in ('read','research','ready','working','claimed') and at and now-at>=180:row['hint']='进度已超过三分钟未更新，请检查接收窗口是否正等待提交审批'
+        elif phase in ('reading','read','research','ready','working','claimed') and at and now-at>=180:row['hint']='进度已超过三分钟未更新，请检查接收窗口是否正等待提交审批'
         result.append(row)
     return result

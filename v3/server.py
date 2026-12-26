@@ -8,7 +8,7 @@ from typing import Optional
 from contextlib import closing
 from mcp.server.fastmcp import FastMCP
 from v3.core import Board
-from v3 import metrics,projects,tracking,decisions,memory
+from v3 import metrics,projects,tracking,decisions,memory,paging
 
 def server(board=None,*,home=None,role=None,review_project=None):
     def bound(project_id):
@@ -39,21 +39,33 @@ def server(board=None,*,home=None,role=None,review_project=None):
         if home and (Path(home)/'handoff.sqlite').is_file():
             from v3_handoff import health
             live=health(home,current)
-            result['handoff']={k:live[k] for k in ['endpoints','sidecar_live','astra_native']}
+            result['handoff']={k:live[k] for k in ['endpoints','sidecar_live','astra_native','agy_enabled']}
         return result
     @app.tool(structured_output=False)
-    def board_read(project_id:str,board_id:str,since:int=0,ack:Optional[int]=None,verify:bool=False,limit:int=32,focus:Optional[str]=None,delivery:Optional[str]=None,stage:Optional[str]=None,note:str='',status_only:bool=False,recall:Optional[str]=None)->dict:
-        """Main only: recall=query searches approved lessons separately outside blind rounds. status_only=true returns current progress without replay or marking read. Read after since. Ack only a returned contiguous through. focus=task ID or @blind acknowledges reading, not claiming. Optional stage research/ready/blocked with short note (no notes during blind)."""
+    def board_read(project_id:str,board_id:str,since:int=0,ack:Optional[int]=None,verify:bool=False,limit:int=32,focus:Optional[str]=None,delivery:Optional[str]=None,stage:Optional[str]=None,note:str='',status_only:bool=False,recall:Optional[str]=None,event_seq:Optional[int]=None,page_id:Optional[str]=None,offset:Optional[int]=None,sha256:Optional[str]=None,length:int=1600)->dict:
+        """Long replies: concatenate text in order, repeat with page_id, sha256, offset=next_offset until complete, then decode codec=json. event_seq reads one public body (0=topic), length in characters. Use since, NOT since_seq. Main only: recall=query searches approved lessons separately outside blind rounds. status_only=true returns current progress without replay or marking read. Read after since. Ack only a returned contiguous through. focus=task ID or @blind acknowledges reading, not claiming. Optional stage research/ready/blocked with short note (no notes during blind)."""
         current=bound(project_id)
+        if length<1 or length>4096:raise ValueError('length 超出范围')
+        if page_id is not None or event_seq is not None:
+            if any((status_only,focus,stage,delivery,note,since,verify,ack is not None,recall is not None,limit!=32)):
+                raise ValueError('续页或定点读取不可混用普通读板参数')
+            if page_id is not None:
+                if event_seq is not None:raise ValueError('不要同时指定页号和事件号')
+                return paging.resume(current,board_id,page_id,offset,sha256,length)
+            if sha256 is not None or offset is not None:raise ValueError('续读需要 page_id')
+            return paging.event(current,board_id,event_seq,length)
+        if sha256 is not None or offset is not None:raise ValueError('续读需要 page_id')
+        def bounded(value):
+            return paging.send(current,board_id,value,length=length)
         if recall is not None:
             if review_project or any((status_only,focus,stage,delivery,note,since,verify,ack is not None)):
                 raise ValueError('只可在主服务单独检索项目经验')
-            return dict(project=current.project,board=board_id,memory=memory.recall(current,board_id,recall,include_stale=False))
+            return bounded(dict(project=current.project,board=board_id,memory=memory.recall(current,board_id,recall,include_stale=False)))
         if status_only:
             if any((focus,delivery,stage,note,since,verify,ack is not None)):raise ValueError('进度查询不能同时确认已读或写回进度')
-            return dict(project=project_id,role=current.actor,board=board_id,handoff=tracking.records(current,board_id),
+            return bounded(dict(project=project_id,role=current.actor,board=board_id,handoff=tracking.records(current,board_id),
                         stats=metrics.board_metrics(current,board_id),
-                        observer=str(current.home/(board_id+'.html')))
+                        observer=str(current.home/(board_id+'.html'))))
         if (delivery or stage or note) and not focus:raise ValueError('进度必须指定 focus')
         if stage and stage not in ('research','ready','blocked'):raise ValueError('无效进度')
         if stage and focus:
@@ -61,21 +73,22 @@ def server(board=None,*,home=None,role=None,review_project=None):
             current.signal(board_id,focus,stage,note,delivery)
             return dict(project=project_id,role=current.actor,board=board_id,handoff=tracking.records(current,board_id))
         context=current.context(board_id,focus,True) if focus and focus!='@blind' else None
-        result=current.read(board_id,since,ack,verify,limit)
-        if focus:
-            current.signal(board_id,focus,stage or 'read',note,delivery)
-            result['handoff']=tracking.records(current,board_id)
-            if context:result['context']=context
-        return result
+        result=current.read(board_id,since,ack,verify,limit,track=False)
+        if context:result['context']=context
+        out=paging.send(current,board_id,result,since,result['through'],length,focus=focus,delivery=delivery)
+        if focus and 'page_id' not in out:out['handoff']=tracking.records(current,board_id)
+        return out
     @app.tool(structured_output=False)
     def board_claim(project_id:str,board_id:str,request_id:str,task:str,action:str='take',paths:Optional[list[str]]=None,ttl:int=900,epoch:Optional[int]=None,outputs:Optional[list[str]]=None)->dict:
         """Take a task. paths = unchanged baseline files, outputs = NEW exclusive candidates, all exchange-relative. Attach outputs on deliver. Renew/release using epoch."""
         if review_project and (paths or outputs):raise ValueError("限评审入口禁止文件认领")
         return bound(project_id).claim(board_id,request_id,task,action,paths,ttl,epoch,outputs)
     @app.tool(structured_output=False)
-    def board_post(project_id:str,board_id:str,request_id:str,kind:str,text:str,artifacts:Optional[list[str]]=None,pin:bool=False,to:Optional[str]=None,task:Optional[str]=None,epoch:Optional[int]=None,wake:bool=False,first:bool=False,refs:Optional[list[int]]=None,recover:bool=False,paths:Optional[list[str]]=None,outputs:Optional[list[str]]=None,usage:Optional[dict]=None,detail:Optional[dict]=None,verdict:Optional[str]=None,edition:Optional[str]=None)->dict:
-        """proposal/message/challenge/idea/evidence or task (task ID, to astra/neon; optional paths/outputs for file tasks), progress/deliver/verify (task, epoch). Artifacts: approved relative paths. Only with explicit user authorization, wake=true on first blind proposal or task dispatches one peer model turn. Never on replies. Set first=true for blind proposals. Task refs selects published event IDs in place of last 12. recover=true only for explicitly authorized, certainly unsent duplicate. Request IDs unique per project and role. Main: verify verdict=accepted/changes_requested/rejected/inconclusive, edition=candidate/integrated/release. issue detail={id,version,state,refs}; memory detail={action,id,version,scope,refs}."""
+    def board_post(project_id:str,board_id:str,request_id:str,kind:str,text:str,artifacts:Optional[list[str]]=None,pin:bool=False,to:Optional[str]=None,task:Optional[str]=None,epoch:Optional[int]=None,wake:bool=False,first:bool=False,refs:Optional[list[int]]=None,recover:bool=False,paths:Optional[list[str]]=None,outputs:Optional[list[str]]=None,usage:Optional[dict]=None,detail:Optional[dict]=None,verdict:Optional[str]=None,edition:Optional[str]=None,via:Optional[str]=None)->dict:
+        """proposal/message/challenge/idea/evidence or task (task ID, to astra/neon; optional paths/outputs for file tasks), progress/deliver/verify (task, epoch). Artifacts: approved relative paths. Only with explicit user authorization, wake=true on first blind proposal or task dispatches one peer model turn. via=agy only after local opt-in, otherwise desktop. Never on replies. Set first=true for blind proposals. Task refs selects published event IDs in place of last 12. recover=true only for explicitly authorized, certainly unsent duplicate. Request IDs unique per project and role. Main: verify verdict=accepted/changes_requested/rejected/inconclusive, edition=candidate/integrated/release. issue detail={id,version,state,refs}; memory detail={action,id,version,scope,refs}."""
         current=bound(project_id)
+        if via is not None and (via not in ('agy','desktop') or not wake or role!='astra'):
+            raise ValueError('via 只支持从 Astra 主动唤醒 Neon')
         if review_project and (wake or recover or artifacts or pin or refs or to or paths or outputs or kind not in ('proposal','progress','deliver','challenge','message','idea','evidence')):
             raise ValueError('限评审入口禁止唤醒、发任务、传文件或决议')
         if kind in ('issue','memory'):
@@ -103,7 +116,7 @@ def server(board=None,*,home=None,role=None,review_project=None):
             from v3_handoff import wake as dispatch
             peer='neon' if current.actor=='astra' else 'astra'
             try:
-                result['handoff']=dispatch(home,current,board_id,target,peer,recover)
+                result['handoff']=dispatch(home,current,board_id,target,peer,recover,via)
             except (ValueError,OSError,sqlite3.Error) as exc:
                 result['handoff']=dict(status='check_required',reason=str(exc)[:180])
         return result

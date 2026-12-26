@@ -12,7 +12,7 @@ HOME=Path.home()/'.local/share/astra-neon-board'
 HERE=Path(__file__).resolve().parent
 
 def install():
-    files=['v3/decisions.py','v3/memory.py','v3/holdout.py','v3_inbox.py','v3/tracking.py','v3_entry.py','v3_handoff.py','v3_receiver.py','v3/__init__.py','v3/core.py','v3/assets.py','v3/server.py','v3/projects.py','v3/sandbox.py','v3/patch_verify.py','v3/metrics.py']
+    files=['v3/receipts.py','v3/paging.py','v3/decisions.py','v3/memory.py','v3/holdout.py','v3_inbox.py','v3/tracking.py','v3_entry.py','v3_handoff.py','v3_receiver.py','v3/__init__.py','v3/core.py','v3/assets.py','v3/server.py','v3/projects.py','v3/sandbox.py','v3/patch_verify.py','v3/metrics.py']
     version=assets.digest(assets.canonical([(n,assets.filehash(HERE/n)) for n in files]).encode())[:16]
     release=HOME/'releases'/version
     release.mkdir(parents=True,exist_ok=True)
